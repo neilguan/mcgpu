@@ -21,6 +21,9 @@ fn main() -> Result<()> {
     let mut engine = engine::Engine::new()?;
 
     // winit's `run` consumes `event_loop` and pulls events until exit.
+    // The method is marked deprecated in winit 0.30 in favor of `run_app`, but
+    // the closure-based API is more ergonomic for our Engine.hander layer.
+    #[allow(deprecated)]
     event_loop.run(move |event, elwt| {
         use engine::EngineHandler;
         match event {

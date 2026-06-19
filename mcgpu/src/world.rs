@@ -1,5 +1,6 @@
 //! Engine-side mirrors of GPU chunk types. Sizes must match the structures
 //! declared in shaders/common.glsl exactly.
+#![allow(dead_code)]
 
 use bytemuck::{Pod, Zeroable};
 use glam::IVec3;

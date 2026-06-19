@@ -55,8 +55,8 @@ pub struct Image {
     pub image: vk::Image,
     pub mem: vk::DeviceMemory,
     pub view: vk::ImageView,
-    pub format: Format,
-    pub extent: vk::Extent3D,
+    pub _format: Format,
+    pub _extent: vk::Extent3D,
 }
 
 struct FrameSync {
@@ -73,8 +73,8 @@ pub struct Renderer {
     instance: Instance,
     physical_device: vk::PhysicalDevice,
     device: Device,
-    queue_family: u32,
-    queue: vk::Queue,
+    pub queue: vk::Queue,
+    pub _queue_family: u32,
     swapchain_ext: ash::khr::swapchain::Device,
     surface_ext: ash::khr::surface::Instance,
 
@@ -99,7 +99,7 @@ pub struct Renderer {
     finalize_pipeline: vk::Pipeline,
     raycast_pipeline: vk::Pipeline,
     edit_pipeline: vk::Pipeline,
-    compute_push_const_range: vk::PushConstantRange,
+    _compute_push_const_range: vk::PushConstantRange,
 
     sampler: vk::Sampler,
 
@@ -284,7 +284,7 @@ impl Renderer {
             instance,
             physical_device,
             device,
-            queue_family, queue,
+            _queue_family: queue_family, queue,
             swapchain_ext, surface_ext,
             surface,
             swapchain, swapchain_images, swapchain_views, swapchain_format, swapchain_extent,
@@ -292,7 +292,7 @@ impl Renderer {
             descriptor_pool, set0_layout, set1_layout, set0, frame_ubo_set,
             pipeline_layout, graphics_pipeline, gen_pipeline, mesh_pipeline, finalize_pipeline,
             raycast_pipeline, edit_pipeline,
-            compute_push_const_range,
+            _compute_push_const_range: compute_push_const_range,
             sampler,
             voxel_arena, chunk_table, vertex_ssbo, indirect_buf, block_table_ssbo, atlas_image,
             chunk_jobs_buf, raycast_result_buf, edit_cmd_buf,
@@ -969,7 +969,7 @@ fn create_instance(entry: &Entry, window: &winit::window::Window) -> Result<Inst
     if debug_utils_enabled {
         let debug_ext = ash::ext::debug_utils::Instance::new(&entry, &instance);
         match unsafe { debug_ext.create_debug_utils_messenger(&debug_messenger_create_info, None) } {
-            Ok(_m) => { std::mem::forget(_m); }
+            Ok(_m) => { let _ = _m; }
             Err(e) => log::warn!("create_debug_utils_messenger failed: {e:?}"),
         }
     }
@@ -1141,8 +1141,8 @@ fn create_depth_image(instance: &Instance, pd: vk::PhysicalDevice, device: &Devi
     };
     unsafe { device.bind_image_memory(image, mem, 0)?; }
     let view = create_image_view(device, image, format, vk::ImageAspectFlags::DEPTH)?;
-    Ok(Image { image, mem, view, format,
-        extent: vk::Extent3D { width: extent.width, height: extent.height, depth: 1 } })
+    Ok(Image { image, mem, view, _format: format,
+        _extent: vk::Extent3D { width: extent.width, height: extent.height, depth: 1 } })
 }
 
 fn create_buffer(instance: &Instance, pd: vk::PhysicalDevice, device: &Device,
@@ -1290,7 +1290,7 @@ fn create_atlas_image(device: &Device, instance: &Instance, pd: vk::PhysicalDevi
         device.free_memory(staging.mem, None);
     }
 
-    Ok(Image { image, mem, view, format: vk::Format::R8G8B8A8_UNORM, extent })
+    Ok(Image { image, mem, view, _format: vk::Format::R8G8B8A8_UNORM, _extent: extent })
 }
 
 fn create_sampler(device: &Device, instance: &Instance, pd: vk::PhysicalDevice)

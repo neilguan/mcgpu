@@ -47,31 +47,34 @@ const ivec3 FACE_DIR[6] = ivec3[6](
 
 // FACE_CORNERS[24]: per-face, 4 corner offsets (CCW from outside).
 // Index by face * 4 + corner_idx (0..3).
+// Side faces choose u_axis perpendicular to world Y and v_axis = -Y so that
+// the texture V axis (which grows downward in image space) aligns with
+// world -Y, putting the top row of the texture at the top of the block.
 const ivec3 FACE_CORNERS[24] = ivec3[24](
+    ivec3(1,1,0),
+    ivec3(1,1,1),
+    ivec3(1,0,1),
     ivec3(1,0,0),
-    ivec3(1,1,0),
-    ivec3(1,1,1),
-    ivec3(1,0,1),
+    ivec3(0,1,1),
+    ivec3(0,1,0),
     ivec3(0,0,0),
     ivec3(0,0,1),
-    ivec3(0,1,1),
-    ivec3(0,1,0),
+    ivec3(1,1,0),
     ivec3(0,1,0),
     ivec3(0,1,1),
     ivec3(1,1,1),
-    ivec3(1,1,0),
     ivec3(0,0,0),
     ivec3(1,0,0),
     ivec3(1,0,1),
     ivec3(0,0,1),
-    ivec3(0,0,1),
-    ivec3(1,0,1),
     ivec3(1,1,1),
     ivec3(0,1,1),
-    ivec3(0,0,0),
+    ivec3(0,0,1),
+    ivec3(1,0,1),
     ivec3(0,1,0),
     ivec3(1,1,0),
-    ivec3(1,0,0)
+    ivec3(1,0,0),
+    ivec3(0,0,0)
 );
 
 // FACE_UV[4]: UVs matching corners 0..3 of every face.
@@ -85,30 +88,30 @@ const vec2 FACE_UV[4] = vec2[4](
 // AO_OFFSETS[72]: per-face, per-corner, 3 neighbor sample offsets.
 // Index by (face * 4 + corner_idx) * 3 + (0=s1, 1=s2, 2=corner).
 const ivec3 AO_OFFSETS[72] = ivec3[72](
-    ivec3(1,1,0), ivec3(1,0,1), ivec3(1,1,1),
-    ivec3(1,-1,0), ivec3(1,0,1), ivec3(1,-1,1),
-    ivec3(1,-1,0), ivec3(1,0,-1), ivec3(1,-1,-1),
-    ivec3(1,1,0), ivec3(1,0,-1), ivec3(1,1,-1),
-    ivec3(0,0,1), ivec3(0,1,0), ivec3(0,1,1),
-    ivec3(0,0,-1), ivec3(0,1,0), ivec3(0,1,-1),
-    ivec3(0,0,-1), ivec3(0,-1,0), ivec3(0,-1,-1),
-    ivec3(0,0,1), ivec3(0,-1,0), ivec3(0,-1,1),
-    ivec3(0,1,1), ivec3(1,1,0), ivec3(1,1,1),
-    ivec3(0,1,-1), ivec3(1,1,0), ivec3(1,1,-1),
-    ivec3(0,1,-1), ivec3(-1,1,0), ivec3(-1,1,-1),
-    ivec3(0,1,1), ivec3(-1,1,0), ivec3(-1,1,1),
+    ivec3(1,1,1), ivec3(1,0,0), ivec3(1,0,1),
+    ivec3(1,1,-1), ivec3(1,0,0), ivec3(1,0,-1),
+    ivec3(1,1,-1), ivec3(1,2,0), ivec3(1,2,-1),
+    ivec3(1,1,1), ivec3(1,2,0), ivec3(1,2,1),
+    ivec3(0,1,0), ivec3(0,0,1), ivec3(0,0,0),
+    ivec3(0,1,2), ivec3(0,0,1), ivec3(0,0,2),
+    ivec3(0,1,2), ivec3(0,2,1), ivec3(0,2,2),
+    ivec3(0,1,0), ivec3(0,2,1), ivec3(0,2,0),
+    ivec3(0,1,0), ivec3(1,1,1), ivec3(0,1,1),
+    ivec3(2,1,0), ivec3(1,1,1), ivec3(2,1,1),
+    ivec3(2,1,0), ivec3(1,1,-1), ivec3(2,1,-1),
+    ivec3(0,1,0), ivec3(1,1,-1), ivec3(0,1,-1),
     ivec3(1,0,0), ivec3(0,0,1), ivec3(1,0,1),
     ivec3(-1,0,0), ivec3(0,0,1), ivec3(-1,0,1),
     ivec3(-1,0,0), ivec3(0,0,-1), ivec3(-1,0,-1),
     ivec3(1,0,0), ivec3(0,0,-1), ivec3(1,0,-1),
-    ivec3(1,0,1), ivec3(0,1,1), ivec3(1,1,1),
-    ivec3(-1,0,1), ivec3(0,1,1), ivec3(-1,1,1),
-    ivec3(-1,0,1), ivec3(0,-1,1), ivec3(-1,-1,1),
-    ivec3(1,0,1), ivec3(0,-1,1), ivec3(1,-1,1),
-    ivec3(0,1,0), ivec3(1,0,0), ivec3(1,1,0),
-    ivec3(0,-1,0), ivec3(1,0,0), ivec3(1,-1,0),
-    ivec3(0,-1,0), ivec3(-1,0,0), ivec3(-1,-1,0),
-    ivec3(0,1,0), ivec3(-1,0,0), ivec3(-1,1,0)
+    ivec3(0,1,1), ivec3(1,0,1), ivec3(0,0,1),
+    ivec3(2,1,1), ivec3(1,0,1), ivec3(2,0,1),
+    ivec3(2,1,1), ivec3(1,2,1), ivec3(2,2,1),
+    ivec3(0,1,1), ivec3(1,2,1), ivec3(0,2,1),
+    ivec3(1,1,0), ivec3(0,0,0), ivec3(1,0,0),
+    ivec3(-1,1,0), ivec3(0,0,0), ivec3(-1,0,0),
+    ivec3(-1,1,0), ivec3(0,2,0), ivec3(-1,2,0),
+    ivec3(1,1,0), ivec3(0,2,0), ivec3(1,2,0)
 );
 
 

@@ -76,7 +76,6 @@ impl ChunkManager {
         for c in to_evict {
             if let Some(h) = self.coord_to_handle.remove(&c) {
                 // Detach this chunk from its neighbors.
-                let info = chunk_table[h as usize];
                 for (face, &off) in NEIGHBOR_OFFSETS.iter().enumerate() {
                     let n_coord = c + off;
                     if let Some(&n_h) = self.coord_to_handle.get(&n_coord) {
@@ -131,14 +130,23 @@ impl ChunkManager {
         // ---- Phase D: scan active set; queue mesh jobs for chunks that are
         // GENERATED (just generated this frame or last) and have all 6 neighbors
         // either GENERATED or MESHED (or unloaded = NEIGHBOR_NONE treated as ready).
+        // DIRTY chunks (edited, already meshed once) are queued unconditionally:
+        // their neighbor voxels are already present (the chunk was meshed before, so
+        // its neighbors were at least GENERATED), and waiting for all neighbors to
+        // re-mesh would deadlock (edit.comp flags the chunk AND its 6 neighbors as
+        // DIRTY, and they'd all wait on each other forever).
         for (_, &h) in self.coord_to_handle.iter() {
             let info = chunk_table[h as usize];
             if info.state == CS_GENERATED || info.state == CS_DIRTY {
-                let ready = info.neighbors.iter().all(|&n| {
-                    if n == NEIGHBOR_NONE { return true; }
-                    let ns = chunk_table[n as usize].state;
-                    ns == CS_GENERATED || ns == CS_MESHED
-                });
+                let ready = if info.state == CS_DIRTY {
+                    true  // already meshed; neighbor data is present
+                } else {
+                    info.neighbors.iter().all(|&n| {
+                        if n == NEIGHBOR_NONE { return true; }
+                        let ns = chunk_table[n as usize].state;
+                        ns == CS_GENERATED || ns == CS_MESHED
+                    })
+                };
                 if ready {
                     chunk_table[h as usize].state = CS_MESHING;
                     chunk_table[h as usize].vertex_count = 0;
