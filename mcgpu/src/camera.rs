@@ -27,13 +27,11 @@ impl Camera {
 
     pub fn forward(&self) -> Vec3 {
         let cp = self.pitch.cos();
-        Vec3::new(self.yaw.sin() * cp, -self.pitch.sin(), -self.yaw.cos() * cp).normalize()
+        Vec3::new(self.yaw.sin() * cp, self.pitch.sin(), -self.yaw.cos() * cp).normalize()
     }
 
     pub fn right(&self) -> Vec3 {
         // right = cross(forward, up) for right-handed coordinate system.
-        // With forward=(sin*cp, -sp, -cos*cp) and up=(0,1,0):
-        // cross(forward, up) = (cos*cp, 0, sin*cp) -> normalized = (cos(yaw), 0, sin(yaw))
         Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin()).normalize()
     }
 
@@ -109,8 +107,8 @@ pub fn update_camera_from_input(cam: &mut Camera, input: &InputState, dt: f32, m
     // Mouse look
     let dx = input.mouse_delta.x * mouse_sens;
     let dy = input.mouse_delta.y * mouse_sens;
-    cam.yaw   -= dx;
-    cam.pitch -= dy;
+    cam.yaw   += dx;
+    cam.pitch += dy;
     cam.pitch = cam.pitch.clamp(-1.55, 1.55);
 
     // Sprint toggle on Ctrl
