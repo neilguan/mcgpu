@@ -1,0 +1,507 @@
+# Source of truth for the curated block palette.
+# Each block has an id (must match its position in the array, 0-based).
+# Textures reference files in Bare Bones pack: assets/minecraft/textures/block/<name>.png
+# Per-face textures: top, bottom, side (side used for n/s/e/w if side-n etc. not specified).
+# Flags:
+#   transparent -> writes alpha; renderer skips back-face culling inward
+#   emissive    -> block contributes light into tile-flux lightmap (handled as (r,g,b) scalar here)
+#   liquid      -> rendered in separate translucent pass, has fluid sim
+#   solid       -> collidable
+
+# id=0 is reserved for AIR (no texture)
+
+[[block]]
+id = 1
+name = "stone"
+top = "stone"
+bottom = "stone"
+side = "stone"
+flags = ["solid"]
+
+[[block]]
+id = 2
+name = "dirt"
+top = "dirt"
+bottom = "dirt"
+side = "dirt"
+flags = ["solid"]
+
+[[block]]
+id = 3
+name = "grass_block"
+top = "grass_block_top"
+bottom = "dirt"
+side = "grass_block_side"
+flags = ["solid"]
+
+[[block]]
+id = 4
+name = "coarse_dirt"
+top = "coarse_dirt"
+bottom = "coarse_dirt"
+side = "coarse_dirt"
+flags = ["solid"]
+
+[[block]]
+id = 5
+name = "sand"
+top = "sand"
+bottom = "sand"
+side = "sand"
+flags = ["solid"]
+
+[[block]]
+id = 6
+name = "red_sand"
+top = "red_sand"
+bottom = "red_sand"
+side = "red_sand"
+flags = ["solid"]
+
+[[block]]
+id = 7
+name = "gravel"
+top = "gravel"
+bottom = "gravel"
+side = "gravel"
+flags = ["solid"]
+
+[[block]]
+id = 8
+name = "cobblestone"
+top = "cobblestone"
+bottom = "cobblestone"
+side = "cobblestone"
+flags = ["solid"]
+
+[[block]]
+id = 9
+name = "moss_block"
+top = "moss_block"
+bottom = "moss_block"
+side = "moss_block"
+flags = ["solid"]
+
+[[block]]
+id = 10
+name = "bedrock"
+top = "bedrock"
+bottom = "bedrock"
+side = "bedrock"
+flags = ["solid"]
+
+[[block]]
+id = 11
+name = "oak_log"
+top = "oak_log_top"
+bottom = "oak_log_top"
+side = "oak_log"
+flags = ["solid"]
+
+[[block]]
+id = 12
+name = "oak_planks"
+top = "oak_planks"
+bottom = "oak_planks"
+side = "oak_planks"
+flags = ["solid"]
+
+[[block]]
+id = 13
+name = "oak_leaves"
+top = "oak_leaves"
+bottom = "oak_leaves"
+side = "oak_leaves"
+flags = ["solid", "transparent"]
+
+[[block]]
+id = 14
+name = "spruce_log"
+top = "spruce_log_top"
+bottom = "spruce_log_top"
+side = "spruce_log"
+flags = ["solid"]
+
+[[block]]
+id = 15
+name = "spruce_planks"
+top = "spruce_planks"
+bottom = "spruce_planks"
+side = "spruce_planks"
+flags = ["solid"]
+
+[[block]]
+id = 16
+name = "spruce_leaves"
+top = "spruce_leaves"
+bottom = "spruce_leaves"
+side = "spruce_leaves"
+flags = ["solid", "transparent"]
+
+[[block]]
+id = 17
+name = "birch_log"
+top = "birch_log_top"
+bottom = "birch_log_top"
+side = "birch_log"
+flags = ["solid"]
+
+[[block]]
+id = 18
+name = "birch_planks"
+top = "birch_planks"
+bottom = "birch_planks"
+side = "birch_planks"
+flags = ["solid"]
+
+[[block]]
+id = 19
+name = "birch_leaves"
+top = "birch_leaves"
+bottom = "birch_leaves"
+side = "birch_leaves"
+flags = ["solid", "transparent"]
+
+[[block]]
+id = 20
+name = "water"
+top = "water_still"
+bottom = "water_still"
+side = "water_still"
+flags = ["liquid", "transparent"]
+
+[[block]]
+id = 21
+name = "lava"
+top = "lava_still"
+bottom = "lava_still"
+side = "lava_still"
+flags = ["liquid", "emissive=15"]
+
+[[block]]
+id = 22
+name = "ice"
+top = "ice"
+bottom = "ice"
+side = "ice"
+flags = ["solid", "transparent"]
+
+[[block]]
+id = 23
+name = "packed_ice"
+top = "packed_ice"
+bottom = "packed_ice"
+side = "packed_ice"
+flags = ["solid"]
+
+[[block]]
+id = 24
+name = "blue_ice"
+top = "blue_ice"
+bottom = "blue_ice"
+side = "blue_ice"
+flags = ["solid"]
+
+[[block]]
+id = 25
+name = "snow"
+top = "snow"
+bottom = "snow"
+side = "snow"
+flags = ["solid"]
+
+[[block]]
+id = 26
+name = "obsidian"
+top = "obsidian"
+bottom = "obsidian"
+side = "obsidian"
+flags = ["solid"]
+
+[[block]]
+id = 27
+name = "glass"
+top = "glass"
+bottom = "glass"
+side = "glass"
+flags = ["solid", "transparent"]
+
+[[block]]
+id = 28
+name = "glowstone"
+top = "glowstone"
+bottom = "glowstone"
+side = "glowstone"
+flags = ["solid", "emissive=14"]
+
+[[block]]
+id = 29
+name = "sea_lantern"
+top = "sea_lantern"
+bottom = "sea_lantern"
+side = "sea_lantern"
+flags = ["solid", "emissive=15"]
+
+[[block]]
+id = 30
+name = "clay"
+top = "clay"
+bottom = "clay"
+side = "clay"
+flags = ["solid"]
+
+[[block]]
+id = 31
+name = "granite"
+top = "granite"
+bottom = "granite"
+side = "granite"
+flags = ["solid"]
+
+[[block]]
+id = 32
+name = "polished_granite"
+top = "polished_granite"
+bottom = "polished_granite"
+side = "polished_granite"
+flags = ["solid"]
+
+[[block]]
+id = 33
+name = "diorite"
+top = "diorite"
+bottom = "diorite"
+side = "diorite"
+flags = ["solid"]
+
+[[block]]
+id = 34
+name = "polished_diorite"
+top = "polished_diorite"
+bottom = "polished_diorite"
+side = "polished_diorite"
+flags = ["solid"]
+
+[[block]]
+id = 35
+name = "andesite"
+top = "andesite"
+bottom = "andesite"
+side = "andesite"
+flags = ["solid"]
+
+[[block]]
+id = 36
+name = "polished_andesite"
+top = "polished_andesite"
+bottom = "polished_andesite"
+side = "polished_andesite"
+flags = ["solid"]
+
+[[block]]
+id = 37
+name = "stone_bricks"
+top = "stone_bricks"
+bottom = "stone_bricks"
+side = "stone_bricks"
+flags = ["solid"]
+
+[[block]]
+id = 38
+name = "mossy_stone_bricks"
+top = "mossy_stone_bricks"
+bottom = "mossy_stone_bricks"
+side = "mossy_stone_bricks"
+flags = ["solid"]
+
+[[block]]
+id = 39
+name = "coal_ore"
+top = "coal_ore"
+bottom = "coal_ore"
+side = "coal_ore"
+flags = ["solid"]
+
+[[block]]
+id = 40
+name = "iron_ore"
+top = "iron_ore"
+bottom = "iron_ore"
+side = "iron_ore"
+flags = ["solid"]
+
+[[block]]
+id = 41
+name = "gold_ore"
+top = "gold_ore"
+bottom = "gold_ore"
+side = "gold_ore"
+flags = ["solid"]
+
+[[block]]
+id = 42
+name = "diamond_ore"
+top = "diamond_ore"
+bottom = "diamond_ore"
+side = "diamond_ore"
+flags = ["solid"]
+
+[[block]]
+id = 43
+name = "emerald_ore"
+top = "emerald_ore"
+bottom = "emerald_ore"
+side = "emerald_ore"
+flags = ["solid"]
+
+[[block]]
+id = 44
+name = "lapis_ore"
+top = "lapis_ore"
+bottom = "lapis_ore"
+side = "lapis_ore"
+flags = ["solid"]
+
+[[block]]
+id = 45
+name = "redstone_ore"
+top = "redstone_ore"
+bottom = "redstone_ore"
+side = "redstone_ore"
+flags = ["solid"]
+
+[[block]]
+id = 46
+name = "copper_ore"
+top = "copper_ore"
+bottom = "copper_ore"
+side = "copper_ore"
+flags = ["solid"]
+
+[[block]]
+id = 47
+name = "deepslate"
+top = "deepslate"
+bottom = "deepslate"
+side = "deepslate"
+flags = ["solid"]
+
+[[block]]
+id = 48
+name = "cobbled_deepslate"
+top = "cobbled_deepslate"
+bottom = "cobbled_deepslate"
+side = "cobbled_deepslate"
+flags = ["solid"]
+
+[[block]]
+id = 49
+name = "deepslate_coal_ore"
+top = "deepslate_coal_ore"
+bottom = "deepslate_coal_ore"
+side = "deepslate_coal_ore"
+flags = ["solid"]
+
+[[block]]
+id = 50
+name = "deepslate_iron_ore"
+top = "deepslate_iron_ore"
+bottom = "deepslate_iron_ore"
+side = "deepslate_iron_ore"
+flags = ["solid"]
+
+[[block]]
+id = 51
+name = "deepslate_gold_ore"
+top = "deepslate_gold_ore"
+bottom = "deepslate_gold_ore"
+side = "deepslate_gold_ore"
+flags = ["solid"]
+
+[[block]]
+id = 52
+name = "deepslate_diamond_ore"
+top = "deepslate_diamond_ore"
+bottom = "deepslate_diamond_ore"
+side = "deepslate_diamond_ore"
+flags = ["solid"]
+
+[[block]]
+id = 53
+name = "deepslate_emerald_ore"
+top = "deepslate_emerald_ore"
+bottom = "deepslate_emerald_ore"
+side = "deepslate_emerald_ore"
+flags = ["solid"]
+
+[[block]]
+id = 54
+name = "deepslate_lapis_ore"
+top = "deepslate_lapis_ore"
+bottom = "deepslate_lapis_ore"
+side = "deepslate_lapis_ore"
+flags = ["solid"]
+
+[[block]]
+id = 55
+name = "deepslate_redstone_ore"
+top = "deepslate_redstone_ore"
+bottom = "deepslate_redstone_ore"
+side = "deepslate_redstone_ore"
+flags = ["solid"]
+
+[[block]]
+id = 56
+name = "deepslate_copper_ore"
+top = "deepslate_copper_ore"
+bottom = "deepslate_copper_ore"
+side = "deepslate_copper_ore"
+flags = ["solid"]
+
+[[block]]
+id = 57
+name = "netherrack"
+top = "netherrack"
+bottom = "netherrack"
+side = "netherrack"
+flags = ["solid"]
+
+[[block]]
+id = 58
+name = "magma"
+top = "magma"
+bottom = "magma"
+side = "magma"
+flags = ["solid", "emissive=12"]
+
+[[block]]
+id = 59
+name = "soul_sand"
+top = "soul_sand"
+bottom = "soul_sand"
+side = "soul_sand"
+flags = ["solid"]
+
+[[block]]
+id = 60
+name = "gold_block"
+top = "gold_block"
+bottom = "gold_block"
+side = "gold_block"
+flags = ["solid"]
+
+[[block]]
+id = 61
+name = "iron_block"
+top = "iron_block"
+bottom = "iron_block"
+side = "iron_block"
+flags = ["solid"]
+
+[[block]]
+id = 62
+name = "diamond_block"
+top = "diamond_block"
+bottom = "diamond_block"
+side = "diamond_block"
+flags = ["solid"]
