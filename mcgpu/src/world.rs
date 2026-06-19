@@ -7,9 +7,9 @@ use glam::IVec3;
 pub const CHUNK_DIM: usize = 16;
 pub const CHUNK_VOL: usize = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM; // 4096
 pub const MAX_CHUNKS: usize = 8192;
-pub const MAX_ACTIVE_CHUNKS: usize = 1024;
-pub const MAX_VERTS_PER_CHUNK: usize = 8192;
-pub const MAX_VERTS: usize = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;  // 8M
+pub const MAX_ACTIVE_CHUNKS: usize = 256;
+pub const MAX_VERTS_PER_CHUNK: usize = 98304;
+pub const MAX_VERTS: usize = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;  // ~25M verts (~500MB)
 
 // Chunk state machine on GPU
 pub const CS_EMPTY: u32           = 0;
@@ -52,11 +52,14 @@ impl ChunkInfo {
     }
 }
 
-/// Mirrors `struct ChunkVertex` in shaders/common.glsl.
+/// Mirrors `struct ChunkVertex` in shaders/common.glsl. 20 bytes (but aligned to 4,
+/// so ash will read as 5×u32 = 20 bytes, which is fine for scalar layout).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Default, Debug)]
 pub struct ChunkVertex {
-    pub packed_xyz: u32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
     pub packed_uv_face: u32,
     pub light: u32,
 }

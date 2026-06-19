@@ -98,6 +98,9 @@ build.bat
 target\release\mcgpu.exe
 ```
 
+> **PowerShell tip**: if `build.bat` isn't recognized, run it via `cmd.exe /c build.bat`
+> (PowerShell doesn't load commands from the current directory by default).
+
 Shaders are prebuilt as SPIR-V and embedded into the binary, so the Vulkan SDK install is optional at build time — only needed if you want to edit GLSL shaders.
 
 ## Regenerating assets

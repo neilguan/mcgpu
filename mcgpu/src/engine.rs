@@ -47,9 +47,9 @@ impl Engine {
             camera: Camera::new(glam::Vec3::new(8.0, 90.0, 8.0), -3.14159 / 4.0, 0.3),
             input: InputState::default(),
             last_frame: Instant::now(),
-            mouse_locked: false,
+            mouse_locked: true,  // auto-lock on startup so the player can look around immediately
             closing: false,
-            hotbar_index: 1,  // dirt by default
+            hotbar_index: 1,
             left_clicked: false,
             right_clicked: false,
         })
@@ -76,7 +76,9 @@ impl EngineHandler for Engine {
             .with_title("mcgpu")
             .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720));
         let window = elwt.create_window(window_attrs)?;
-        window.set_cursor_visible(!self.mouse_locked);
+        // Auto-lock mouse on startup.
+        let _ = window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
+        window.set_cursor_visible(false);
 
         let mut renderer = Renderer::new(&window)?;
         renderer.init_chunk_manager()?;

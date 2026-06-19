@@ -9,7 +9,6 @@
 #extension GL_EXT_scalar_block_layout  : enable
 #extension GL_EXT_shader_8bit_storage  : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
-#extension GL_EXT_nonuniform_qualifier : enable
 
 // ----- Engine-wide constants -----------------------------------------------
 
@@ -21,9 +20,9 @@ const uint CHUNK_DIM     = 16;            // 16x16x16 voxels per sub-chunk
 const uint CHUNK_VOL     = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
 const uint MAX_CHUNKS          = 8192;   // arena slot pool (32 MB voxel SSBO)
-const uint MAX_ACTIVE_CHUNKS   = 1024;    // simultaneous vert-budget ceiling
-const uint MAX_VERTS_PER_CHUNK = 8192;    // vert range reserved per chunk
-const uint MAX_VERTS          = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;  // 8 M verts (96 MB)
+const uint MAX_ACTIVE_CHUNKS   = 256;     // simultaneous vert-budget ceiling
+const uint MAX_VERTS_PER_CHUNK = 98304;   // 4096 voxels × 6 faces × 4 verts (max possible)
+const uint MAX_VERTS          = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 
 // Chunk state machine (CPU + GPU agree on these)
 const uint CS_EMPTY            = 0;
@@ -63,8 +62,10 @@ layout(set = 0, binding = 1, scalar) buffer ChunkTable {
 
 // Set 0, binding 2: vertex SSBO written by mesher, consumed by vert shader
 struct ChunkVertex {
-    uint packed_xyz;     // x:10 | y:10 | z:10 | reserved:3 | (uv_kind:1) << 31
-    uint packed_uv_face; // u:8 | v:8 | face:3 | ao:4 | shaded:1 | block_id:8 | spare_bits
+    int x;           // world X position of this vertex
+    int y;           // world Y position
+    int z;           // world Z position
+    uint packed_uv_face; // u:8 | v:8 | face:3 | ao:4 | block_id:8
     uint light;           // baked AO via msb nibble, dynamic via low nibble later
 };
 

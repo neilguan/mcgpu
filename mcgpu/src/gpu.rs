@@ -62,6 +62,10 @@ pub struct Image {
 struct FrameSync {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Binary semaphore signaled by vkAcquireNextImageKHR; waited on by graphics submit.
+    image_acquire_sem: vk::Semaphore,
+    /// Binary semaphore signaled by graphics submit; waited on by vkQueuePresentKHR.
+    render_done_sem: vk::Semaphore,
 }
 
 pub struct Renderer {
@@ -114,9 +118,8 @@ pub struct Renderer {
 
     cmd_pool: vk::CommandPool,
     frames: [FrameSync; MAX_FRAMES_IN_FLIGHT],
-    timeline_semaphore: vk::Semaphore,
     frame_index: usize,
-    timeline_counter: u64,
+    frame_counter: u64,
 
     out_of_date: bool,
     startup_time: Instant,
@@ -257,19 +260,22 @@ impl Renderer {
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32))?
         };
-        let timeline_semaphore = unsafe {
-            let mut ty = vk::SemaphoreTypeCreateInfo::default()
-                .semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)?
-        };
         let mut frames = [(); MAX_FRAMES_IN_FLIGHT].map(|_| FrameSync {
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
+            image_acquire_sem: vk::Semaphore::null(),
+            render_done_sem: vk::Semaphore::null(),
         });
         for (i, f) in frames.iter_mut().enumerate() {
             f.cmd = cmd_bufs[i];
             f.fence = unsafe {
                 device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?
+            };
+            f.image_acquire_sem = unsafe {
+                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+            };
+            f.render_done_sem = unsafe {
+                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
             };
         }
 
@@ -291,8 +297,8 @@ impl Renderer {
             voxel_arena, chunk_table, vertex_ssbo, indirect_buf, block_table_ssbo, atlas_image,
             chunk_jobs_buf, raycast_result_buf, edit_cmd_buf,
             frame_ubo, frame_ubo_offsets,
-            cmd_pool, frames, timeline_semaphore,
-            frame_index: 0, timeline_counter: 0,
+            cmd_pool, frames,
+            frame_index: 0, frame_counter: 0,
             out_of_date: false,
             startup_time: Instant::now(),
             chunk_manager: ChunkManager::new(),
@@ -396,20 +402,24 @@ impl Renderer {
     }
 
     fn end_one_time(&self, cmd: vk::CommandBuffer) -> Result<()> {
+        log::trace!("end_one_time: end_command_buffer");
         unsafe { self.device.end_command_buffer(cmd)?; }
+        log::trace!("end_one_time: queue_submit");
         let submits = [vk::SubmitInfo::default()
             .command_buffers(std::slice::from_ref(&cmd))];
         unsafe {
             self.device.queue_submit(self.queue, &submits, vk::Fence::null())?;
+            log::trace!("end_one_time: queue_wait_idle");
             match self.device.queue_wait_idle(self.queue) {
-                Ok(()) => {}
+                Ok(()) => { log::trace!("end_one_time: queue_wait_idle ok"); }
                 Err(e) => {
                     log::warn!("queue_wait_idle after one-time cmd failed: {e:?}");
-                    // The command buffer may still be in-flight; force device idle.
                     let _ = self.device.device_wait_idle();
                 }
             }
+            log::trace!("end_one_time: free_command_buffers");
             self.device.free_command_buffers(self.cmd_pool, std::slice::from_ref(&cmd));
+            log::trace!("end_one_time: free ok");
         }
         Ok(())
     }
@@ -550,7 +560,7 @@ impl Renderer {
             fog_color_pat: [0.55, 0.75, 0.95, dt],
             near_far: [0.05, 4096.0],
             viewport: [self.swapchain_extent.width as f32, self.swapchain_extent.height as f32],
-            frame_counter: self.timeline_counter as u32,
+            frame_counter: self.frame_counter as u32,
             player_chunk: [player_chunk.x as u32, player_chunk.y as u32, player_chunk.z as u32],
         };
         let offset = self.frame_ubo_offsets[frame_idx];
@@ -575,6 +585,7 @@ impl Renderer {
 
         if self.first_frame || g > 0 || m > 0 || a > 0 || true {
             let cmd = self.begin_one_time()?;
+            log::debug!("compute cmd begin ok");
             unsafe {
                 let dev = &self.device;
                 dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
@@ -586,6 +597,7 @@ impl Renderer {
                 dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
                     0, bytemuck::bytes_of(&pc));
                 dev.cmd_dispatch(cmd, 1, 1, 1);
+                log::debug!("edit dispatched");
 
                 let barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -602,6 +614,7 @@ impl Renderer {
                     dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
                         0, bytemuck::bytes_of(&pc));
                     dev.cmd_dispatch(cmd, g as u32, 1, 1);
+                    log::debug!("gen dispatched: g={}", g);
 
                     let barrier = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -619,6 +632,7 @@ impl Renderer {
                     dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
                         0, bytemuck::bytes_of(&pc));
                     dev.cmd_dispatch(cmd, m as u32, 1, 1);
+                    log::debug!("mesh dispatched: m={}", m);
 
                     let barrier = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -637,6 +651,7 @@ impl Renderer {
                         0, bytemuck::bytes_of(&pc));
                     let wg = ((a as u32) + 63) / 64;
                     dev.cmd_dispatch(cmd, wg, 1, 1);
+                    log::debug!("finalize dispatched: a={} wg={}", a, wg);
 
                     let barrier = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -649,21 +664,29 @@ impl Renderer {
                 }
 
                 // ---- RAYCAST pass: 1 workgroup, 1 invocation.
-                // Must come after any terrain/mesh changes so the result reflects the new state.
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.raycast_pipeline);
+
+                // Bind set 1 (FrameUbo) -- raycast reads frame.camPos + invViewProj.
+                let offset_u32 = self.frame_ubo_offsets[frame_idx] as u32;
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
+                    1, std::slice::from_ref(&self.frame_ubo_set[frame_idx]),
+                    std::slice::from_ref(&offset_u32));
+
                 let pc = ComputePushConstant { job_count: 1, job_offset: 0 };
                 dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
                     0, bytemuck::bytes_of(&pc));
                 dev.cmd_dispatch(cmd, 1, 1, 1);
+                log::debug!("raycast dispatched");
 
                 let barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ);
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
                 dev.cmd_pipeline_barrier(cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
                     vk::DependencyFlags::empty(),
                     std::slice::from_ref(&barrier), &[], &[]);
             }
+            log::debug!("end_one_time calling");
             self.end_one_time(cmd)?;
             self.first_frame = false;
 
@@ -671,14 +694,32 @@ impl Renderer {
             let raycast_bytes = self.raycast_result_buf.as_bytes();
             let result: &RaycastResult = bytemuck::from_bytes(&raycast_bytes[..std::mem::size_of::<RaycastResult>()]);
             self.last_raycast = *result;
+            log::debug!("raycast readback: did_hit={}", self.last_raycast.did_hit);
+
+            // Diagnostic: dump a few chunk states to see if gen actually ran.
+            {
+                let bytes = self.chunk_table.as_bytes();
+                let ptr = bytes.as_ptr() as *const ChunkInfo;
+                let len = bytes.len() / std::mem::size_of::<ChunkInfo>();
+                let table: &[ChunkInfo] = unsafe { std::slice::from_raw_parts(ptr, len) };
+                let mut counts = [0u32; 8];
+                for ci in table.iter().take(300) {
+                    if ci.state < 8 { counts[ci.state as usize] += 1; }
+                }
+                log::debug!("chunk states: EMPTY={} GENING={} GENED={} MESHING={} MESHED={} DIRTY={} PENDING={}",
+                    counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
+            }
         }
 
         // ----------------- Graphics submit -----------------
-        // Acquire next image.
+        // Acquire next image. The image_acquire_sem signals when acquire is complete;
+        // we wait on it in queue_submit so the GPU doesn't render to an un-acquired image.
         log::debug!("acquire_next_image");
+        let frame_idx_local = self.frame_index;
+        let frame_local = &self.frames[frame_idx_local];
         let (next_idx, suboptimal) = unsafe {
             self.swapchain_ext.acquire_next_image(
-                self.swapchain, u64::MAX, vk::Semaphore::null(), frame.fence)?
+                self.swapchain, u64::MAX, frame_local.image_acquire_sem, vk::Fence::null())?
         };
         log::debug!("acquire_next_image: idx={}", next_idx);
         if suboptimal { self.out_of_date = true; }
@@ -790,15 +831,16 @@ impl Renderer {
         unsafe { self.device.end_command_buffer(cmd)?; }
         log::debug!("graphics_cmd recorded: end");
 
-        // Submit with timeline signal.
-        self.timeline_counter += 1;
-        let signal_value = self.timeline_counter;
-        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
-            .signal_semaphore_values(std::slice::from_ref(&signal_value));
+        // Submit with: wait on image_acquire_sem before drawing, then signal render_done_sem.
+        // The fence waits for command completion; render_done_sem is consumed by present.
+        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        let wait_sems = [frame.image_acquire_sem];
+        let signal_sems = [frame.render_done_sem];
         let submits = [vk::SubmitInfo::default()
             .command_buffers(std::slice::from_ref(&cmd))
-            .signal_semaphores(std::slice::from_ref(&self.timeline_semaphore))
-            .push_next(&mut timeline_info)];
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&wait_stages)
+            .signal_semaphores(&signal_sems)];
         log::debug!("queue_submit graphics");
         unsafe {
             self.device.queue_submit(self.queue, &submits, frame.fence)?;
@@ -806,7 +848,7 @@ impl Renderer {
         log::debug!("queue_submit ok");
 
         let present = vk::PresentInfoKHR::default()
-            .wait_semaphores(std::slice::from_ref(&self.timeline_semaphore))
+            .wait_semaphores(std::slice::from_ref(&frame.render_done_sem))
             .swapchains(std::slice::from_ref(&self.swapchain))
             .image_indices(std::slice::from_ref(&next_idx));
         log::debug!("queue_present");
@@ -815,6 +857,7 @@ impl Renderer {
         }
         log::debug!("queue_present ok");
         self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         Ok(())
     }
 }
@@ -823,8 +866,12 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().ok();
-            for f in &self.frames { self.device.destroy_fence(f.fence, None); }
-            self.device.destroy_semaphore(self.timeline_semaphore, None);
+            for f in &self.frames {
+                self.device.destroy_fence(f.fence, None);
+                self.device.destroy_semaphore(f.image_acquire_sem, None);
+                self.device.destroy_semaphore(f.render_done_sem, None);
+            }
+            self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_descriptor_pool(self.descriptor_pool, None);
             self.device.destroy_descriptor_set_layout(self.set0_layout, None);
@@ -879,18 +926,73 @@ fn create_instance(entry: &Entry, window: &winit::window::Window) -> Result<Inst
 
     let validation_layer = CString::new("VK_LAYER_KHRONOS_validation").unwrap();
     let mut layers: Vec<*const std::os::raw::c_char> = Vec::new();
-    if std::env::var("MCGPU_VALIDATION").is_ok() {
+    let validation_enabled = std::env::var("MCGPU_VALIDATION").is_ok();
+    if validation_enabled {
         let avail = unsafe { entry.enumerate_instance_layer_properties()? };
         if avail.iter().any(|p| p.layer_name_as_c_str() == Ok(validation_layer.as_c_str())) {
             layers.push(validation_layer.as_ptr());
+            // Also enable the debug utils extension so we get vkCmd-blame messages.
+            exts.push(ash::vk::EXT_DEBUG_UTILS_NAME.as_ptr());
         } else { log::warn!("validation layer requested but unavailable"); }
     }
+
+    let mut debug_messenger_create_info = ash::vk::DebugUtilsMessengerCreateInfoEXT::default()
+        .message_severity(ash::vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+            | ash::vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+            | ash::vk::DebugUtilsMessageSeverityFlagsEXT::INFO)
+        .message_type(ash::vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+            | ash::vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+            | ash::vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE)
+        .pfn_user_callback(Some(debug_messenger_callback));
 
     let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
         .enabled_extension_names(&exts)
-        .enabled_layer_names(&layers);
-    unsafe { entry.create_instance(&create_info, None) }.context("create_instance")
+        .enabled_layer_names(&layers)
+        .push_next(&mut debug_messenger_create_info);
+    let instance = unsafe { entry.create_instance(&create_info, None) }.context("create_instance")?;
+
+    // Register the debug messenger now that we have an Instance. Deliberately leaked
+    // (it lives for the lifetime of the process; only created when validation is on).
+    if validation_enabled {
+        // Some drivers (e.g. lavapipe) don't implement VK_EXT_debug_utils at all;
+        // ash's loader panics rather than returning Err when the function is missing.
+        // Use catch_unwind so we fall back to "just validation, no messenger".
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let debug_ext = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            unsafe { debug_ext.create_debug_utils_messenger(&debug_messenger_create_info, None) }
+        }));
+        match result {
+            Ok(Ok(_m)) => { std::mem::forget(_m); }
+            Ok(Err(e)) => log::warn!("create_debug_utils_messenger failed: {e:?}"),
+            Err(_) => log::warn!("VK_EXT_debug_utils not available on this driver; validation messages won't be captured"),
+        }
+    }
+
+    Ok(instance)
+}
+
+// SAFETY: callback reads message level strings via CStr::from_ptr — kept brief.
+unsafe extern "system" fn debug_messenger_callback(
+    msg_flags: vk::DebugUtilsMessageSeverityFlagsEXT,
+    msg_types: vk::DebugUtilsMessageTypeFlagsEXT,
+    p_callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _p_user_data: *mut std::os::raw::c_void,
+) -> vk::Bool32 {
+    let level = if msg_flags.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        log::Level::Error
+    } else if msg_flags.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
+        log::Level::Warn
+    } else if msg_flags.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
+        log::Level::Info
+    } else { log::Level::Debug };
+
+    let user = if p_callback_data.is_null() { String::new() } else {
+        let cbd = &*p_callback_data;
+        if cbd.p_message.is_null() { String::new() } else { std::ffi::CStr::from_ptr(cbd.p_message).to_string_lossy().into_owned() }
+    };
+    log::log!(level, "vk[{:?}]: {}", msg_types, user.trim());
+    vk::FALSE
 }
 
 fn pick_physical_device(instance: &Instance) -> Result<vk::PhysicalDevice> {
@@ -922,16 +1024,28 @@ fn create_device(instance: &Instance, pd: vk::PhysicalDevice, queue_family: u32)
         .queue_family_index(queue_family)
         .queue_priorities(&priorities)];
     let exts: [*const std::os::raw::c_char; 1] = [ash::vk::KHR_SWAPCHAIN_NAME.as_ptr()];
+    // Enable core + Vulkan 1.2/1.3 features our shaders rely on.
+    // Without these, NVIDIA's strict driver returns ERROR_DEVICE_LOST on
+    // the first compute dispatch / sampler binding / vertex-shader SSBO read.
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default()
-        .timeline_semaphore(true);
+        .scalar_block_layout(true)
+        .storage_buffer8_bit_access(true)
+        .uniform_and_storage_buffer8_bit_access(true)
+        .shader_int8(true);
     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
-        .synchronization2(true);
+        .synchronization2(true)
+        .maintenance4(true);
+    let mut features2 = vk::PhysicalDeviceFeatures2::default();
+    features2.features.robust_buffer_access = vk::TRUE;
+    features2.features.sampler_anisotropy = vk::TRUE;
+    features2.features.vertex_pipeline_stores_and_atomics = vk::TRUE;
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&qci)
         .enabled_extension_names(&exts)
         .push_next(&mut vulkan12)
-        .push_next(&mut vulkan13);
+        .push_next(&mut vulkan13)
+        .push_next(&mut features2);
     unsafe { instance.create_device(pd, &create_info, None) }.context("create_device")
 }
 
@@ -1222,9 +1336,8 @@ fn create_descriptors(
             .binding(3).descriptor_type(DT::STORAGE_BUFFER).descriptor_count(1)
             .stage_flags(SF::COMPUTE),
         vk::DescriptorSetLayoutBinding::default()
-            .binding(4).descriptor_type(DT::SAMPLER).descriptor_count(1)
-            .stage_flags(SF::FRAGMENT)
-            .immutable_samplers(std::slice::from_ref(sampler)),
+            .binding(4).descriptor_type(DT::COMBINED_IMAGE_SAMPLER).descriptor_count(1)
+            .stage_flags(SF::FRAGMENT),
         vk::DescriptorSetLayoutBinding::default()
             .binding(5).descriptor_type(DT::STORAGE_BUFFER).descriptor_count(1)
             .stage_flags(SF::COMPUTE | SF::FRAGMENT),
@@ -1253,7 +1366,7 @@ fn create_descriptors(
 
     let pool_sizes = [
         vk::DescriptorPoolSize::default().ty(DT::STORAGE_BUFFER).descriptor_count(64),
-        vk::DescriptorPoolSize::default().ty(DT::SAMPLER).descriptor_count(4),
+        vk::DescriptorPoolSize::default().ty(DT::COMBINED_IMAGE_SAMPLER).descriptor_count(4),
         vk::DescriptorPoolSize::default().ty(DT::UNIFORM_BUFFER_DYNAMIC).descriptor_count(4),
     ];
     let descriptor_pool = unsafe {
@@ -1307,7 +1420,7 @@ fn create_descriptors(
             .descriptor_type(DT::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&indirect_info)),
         vk::WriteDescriptorSet::default()
             .dst_set(set0).dst_binding(4).dst_array_element(0)
-            .descriptor_type(DT::SAMPLER).image_info(std::slice::from_ref(&atlas_info)),
+            .descriptor_type(DT::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(&atlas_info)),
         vk::WriteDescriptorSet::default()
             .dst_set(set0).dst_binding(5).dst_array_element(0)
             .descriptor_type(DT::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&block_info)),
@@ -1325,10 +1438,12 @@ fn create_descriptors(
 
     let mut set1_writes = Vec::new();
     let mut set1_buf_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
-    for i in 0..MAX_FRAMES_IN_FLIGHT {
+    for _ in 0..MAX_FRAMES_IN_FLIGHT {
+        // Dynamic UBO: offset is supplied at bind time, not in the descriptor.
+        // Setting offset here too would double-offset and cause device-lost.
         set1_buf_infos.push(vk::DescriptorBufferInfo::default()
             .buffer(frame_ubo.buf)
-            .offset(ubo_aligned_size * i as u64)
+            .offset(0)
             .range(ubo_aligned_size));
     }
     for i in 0..MAX_FRAMES_IN_FLIGHT {

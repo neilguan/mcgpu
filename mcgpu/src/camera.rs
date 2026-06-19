@@ -31,7 +31,10 @@ impl Camera {
     }
 
     pub fn right(&self) -> Vec3 {
-        Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize()
+        // right = cross(forward, up) for right-handed coordinate system.
+        // With forward=(sin*cp, -sp, -cos*cp) and up=(0,1,0):
+        // cross(forward, up) = (cos*cp, 0, sin*cp) -> normalized = (cos(yaw), 0, sin(yaw))
+        Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin()).normalize()
     }
 
     pub fn view(&self) -> glam::Mat4 {
