@@ -927,12 +927,24 @@ fn create_instance(entry: &Entry, window: &winit::window::Window) -> Result<Inst
     let validation_layer = CString::new("VK_LAYER_KHRONOS_validation").unwrap();
     let mut layers: Vec<*const std::os::raw::c_char> = Vec::new();
     let validation_enabled = std::env::var("MCGPU_VALIDATION").is_ok();
+    let mut debug_utils_enabled = false;
     if validation_enabled {
         let avail = unsafe { entry.enumerate_instance_layer_properties()? };
         if avail.iter().any(|p| p.layer_name_as_c_str() == Ok(validation_layer.as_c_str())) {
             layers.push(validation_layer.as_ptr());
-            // Also enable the debug utils extension so we get vkCmd-blame messages.
-            exts.push(ash::vk::EXT_DEBUG_UTILS_NAME.as_ptr());
+            let ext_avail = unsafe { entry.enumerate_instance_extension_properties(None)? };
+            let dbg_bytes = ash::vk::EXT_DEBUG_UTILS_NAME.to_bytes();
+            if ext_avail.iter().any(|e| {
+                let bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(e.extension_name.as_ptr() as *const u8, e.extension_name.len())
+                };
+                std::ffi::CStr::from_bytes_until_nul(bytes).map(|c| c.to_bytes()) == Ok(dbg_bytes)
+            }) {
+                exts.push(ash::vk::EXT_DEBUG_UTILS_NAME.as_ptr());
+                debug_utils_enabled = true;
+            } else {
+                log::warn!("VK_EXT_debug_utils not enumerated on this driver; validation messages won't be captured");
+            }
         } else { log::warn!("validation layer requested but unavailable"); }
     }
 
@@ -954,18 +966,11 @@ fn create_instance(entry: &Entry, window: &winit::window::Window) -> Result<Inst
 
     // Register the debug messenger now that we have an Instance. Deliberately leaked
     // (it lives for the lifetime of the process; only created when validation is on).
-    if validation_enabled {
-        // Some drivers (e.g. lavapipe) don't implement VK_EXT_debug_utils at all;
-        // ash's loader panics rather than returning Err when the function is missing.
-        // Use catch_unwind so we fall back to "just validation, no messenger".
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let debug_ext = ash::ext::debug_utils::Instance::new(&entry, &instance);
-            unsafe { debug_ext.create_debug_utils_messenger(&debug_messenger_create_info, None) }
-        }));
-        match result {
-            Ok(Ok(_m)) => { std::mem::forget(_m); }
-            Ok(Err(e)) => log::warn!("create_debug_utils_messenger failed: {e:?}"),
-            Err(_) => log::warn!("VK_EXT_debug_utils not available on this driver; validation messages won't be captured"),
+    if debug_utils_enabled {
+        let debug_ext = ash::ext::debug_utils::Instance::new(&entry, &instance);
+        match unsafe { debug_ext.create_debug_utils_messenger(&debug_messenger_create_info, None) } {
+            Ok(_m) => { std::mem::forget(_m); }
+            Err(e) => log::warn!("create_debug_utils_messenger failed: {e:?}"),
         }
     }
 

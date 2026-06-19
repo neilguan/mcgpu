@@ -41,7 +41,11 @@ impl Camera {
     }
 
     pub fn proj(&self) -> glam::Mat4 {
-        glam::Mat4::perspective_rh(self.fov, self.aspect, 0.05, 4096.0)
+        // perspective_rh: Vulkan NDC has Y pointing DOWN; negate Y so +Y world = UP on screen.
+        let mut p = glam::Mat4::perspective_rh(self.fov, self.aspect, 0.05, 4096.0);
+        // Negate the [1][1] element to flip Y for Vulkan.
+        p.y_axis.y = -p.y_axis.y;
+        p
     }
 
     pub fn view_proj(&self) -> glam::Mat4 {
@@ -104,11 +108,14 @@ impl InputState {
 }
 
 pub fn update_camera_from_input(cam: &mut Camera, input: &InputState, dt: f32, mouse_sens: f32) {
-    // Mouse look
+    // Mouse look (winit MouseMotion: +dx=right, +dy=down).
+    // forward(yaw) = (sin(yaw), ., -cos(yaw)); increasing yaw rotates the
+    // view clockwise viewed from above, so yaw += dx matches "mouse-right
+    // => turn right". Pitch -= dy so mouse-up (dy<0) => pitch up => look up.
     let dx = input.mouse_delta.x * mouse_sens;
     let dy = input.mouse_delta.y * mouse_sens;
     cam.yaw   += dx;
-    cam.pitch += dy;
+    cam.pitch -= dy;
     cam.pitch = cam.pitch.clamp(-1.55, 1.55);
 
     // Sprint toggle on Ctrl
@@ -123,7 +130,6 @@ pub fn update_camera_from_input(cam: &mut Camera, input: &InputState, dt: f32, m
     if input.is_down(KeyCode::KeyD) { dir += cam.right(); }
     if input.is_down(KeyCode::Space) { dir.y += 1.0; }
     if input.is_down(KeyCode::ShiftLeft) || input.is_down(KeyCode::ShiftRight) { dir.y -= 1.0; }
-
     if dir.length_squared() > 0.0 {
         cam.pos += dir.normalize() * speed * dt;
     }
