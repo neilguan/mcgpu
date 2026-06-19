@@ -98,6 +98,39 @@ layout(set = 0, binding = 6, scalar) readonly buffer ChunkJobsBuf {
     uint chunkHandles[];                     // chunk handles to process this frame
 } chunkJobs;
 
+// Set 0, binding 7: raycast result SSBO. Written by raycast.comp, read back by CPU.
+// Only the first 28 bytes are used for v1: didHit, chunkIdx, voxelX, voxelY, voxelZ, normal.
+struct RaycastResult {
+    uint  didHit;        // 0 or 1
+    uint  chunkIdx;      // handle into chunkTable
+    uint  voxelX;        // chunk-local voxel X (0..15)
+    uint  voxelY;
+    uint  voxelZ;
+    uint  normal;        // face enum (0..5 or 0xFFFFFFFF for none)
+    uint  blockId;       // existing block id at hit (for break requests)
+    uint  pad;
+};
+
+layout(set = 0, binding = 7, scalar) buffer RaycastBuf {
+    RaycastResult r;
+} raycastBuf;
+
+// Set 0, binding 8: edit command SSBO. Written by CPU, read by edit.comp.
+struct EditCmd {
+    uint applyFlag;       // 1 = apply this edit, 0 = no-op
+    uint chunkIdx;     // handle into chunkTable
+    uint voxelX;       // chunk-local voxel coords (0..15)
+    uint voxelY;
+    uint voxelZ;
+    uint newBlockId;   // block id to set (0 for air = break)
+    uint blockIdForAdj; // optional block id for the "place adjacent" case
+    uint pad;
+};
+
+layout(set = 0, binding = 8, scalar) buffer EditCmdBuf {
+    EditCmd cmd;
+} editCmd;
+
 // ----- Push constants -------------------------------------------------------
 
 // Frame UBO -- bound in dynamic uniform buffer at set 1

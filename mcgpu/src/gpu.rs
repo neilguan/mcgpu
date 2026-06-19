@@ -25,6 +25,8 @@ use crate::chunk_manager::ChunkManager;
 const GEN_COMP_SPV:      &[u8] = include_bytes!("../shaders/spirv/gen.comp.spv");
 const MESH_COMP_SPV:     &[u8] = include_bytes!("../shaders/spirv/mesh.comp.spv");
 const FINALIZE_COMP_SPV: &[u8] = include_bytes!("../shaders/spirv/finalize.comp.spv");
+const RAYCAST_COMP_SPV:  &[u8] = include_bytes!("../shaders/spirv/raycast.comp.spv");
+const EDIT_COMP_SPV:     &[u8] = include_bytes!("../shaders/spirv/edit.comp.spv");
 const VERT_SPV:          &[u8] = include_bytes!("../shaders/spirv/passthrough.vert.spv");
 const FRAG_SPV:          &[u8] = include_bytes!("../shaders/spirv/passthrough.frag.spv");
 
@@ -91,6 +93,8 @@ pub struct Renderer {
     gen_pipeline: vk::Pipeline,
     mesh_pipeline: vk::Pipeline,
     finalize_pipeline: vk::Pipeline,
+    raycast_pipeline: vk::Pipeline,
+    edit_pipeline: vk::Pipeline,
     compute_push_const_range: vk::PushConstantRange,
 
     sampler: vk::Sampler,
@@ -102,6 +106,8 @@ pub struct Renderer {
     block_table_ssbo: Buffer,
     atlas_image: Image,
     chunk_jobs_buf: Buffer,    // ChunkJobsBuf: MAX_ACTIVE_CHUNKS u32s, host-visible
+    raycast_result_buf: Buffer, // RaycastBuf: 32 bytes, host-visible
+    edit_cmd_buf: Buffer,        // EditCmd: 32 bytes, host-visible
 
     frame_ubo: Buffer,
     frame_ubo_offsets: [u64; MAX_FRAMES_IN_FLIGHT],
@@ -117,6 +123,11 @@ pub struct Renderer {
 
     chunk_manager: ChunkManager,
     first_frame: bool,
+
+    /// Result of last frame's raycast. Used to compute placement coordinates for break/place.
+    pub last_raycast: RaycastResult,
+    /// Pending edit to dispatch this frame (set externally by the engine).
+    pub pending_edit: EditCmd,
 }
 
 unsafe impl Send for Renderer {}
@@ -169,6 +180,16 @@ impl Renderer {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
 
+        let raycast_result_buf = create_buffer(&instance, physical_device, &device,
+            RAYCAST_RESULT_SIZE,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+
+        let edit_cmd_buf = create_buffer(&instance, physical_device, &device,
+            EDIT_CMD_SIZE,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+
         let block_table_ssbo = {
             let mut entries: Vec<BlockInfoSsbo> = Vec::with_capacity(block_table::NUM_BLOCK_IDS);
             for def in block_table::BLOCK_DEFS.iter() {
@@ -204,7 +225,8 @@ impl Renderer {
         let (set0_layout, set1_layout, descriptor_pool, set0, frame_ubo_set)
             = create_descriptors(&device, &voxel_arena, &chunk_table, &vertex_ssbo,
                                  &indirect_buf, &atlas_image, &block_table_ssbo,
-                                 &sampler, &frame_ubo, ubo_aligned_size, &chunk_jobs_buf)?;
+                                 &sampler, &frame_ubo, ubo_aligned_size, &chunk_jobs_buf,
+                                 &raycast_result_buf, &edit_cmd_buf)?;
 
         let compute_push_const_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -221,6 +243,8 @@ impl Renderer {
         let gen_pipeline = create_compute_pipeline(&device, pipeline_layout, GEN_COMP_SPV)?;
         let mesh_pipeline = create_compute_pipeline(&device, pipeline_layout, MESH_COMP_SPV)?;
         let finalize_pipeline = create_compute_pipeline(&device, pipeline_layout, FINALIZE_COMP_SPV)?;
+        let raycast_pipeline = create_compute_pipeline(&device, pipeline_layout, RAYCAST_COMP_SPV)?;
+        let edit_pipeline = create_compute_pipeline(&device, pipeline_layout, EDIT_COMP_SPV)?;
 
         let cmd_pool = unsafe {
             device.create_command_pool(&vk::CommandPoolCreateInfo::default()
@@ -261,10 +285,11 @@ impl Renderer {
             depth_image,
             descriptor_pool, set0_layout, set1_layout, set0, frame_ubo_set,
             pipeline_layout, graphics_pipeline, gen_pipeline, mesh_pipeline, finalize_pipeline,
+            raycast_pipeline, edit_pipeline,
             compute_push_const_range,
             sampler,
             voxel_arena, chunk_table, vertex_ssbo, indirect_buf, block_table_ssbo, atlas_image,
-            chunk_jobs_buf,
+            chunk_jobs_buf, raycast_result_buf, edit_cmd_buf,
             frame_ubo, frame_ubo_offsets,
             cmd_pool, frames, timeline_semaphore,
             frame_index: 0, timeline_counter: 0,
@@ -272,6 +297,8 @@ impl Renderer {
             startup_time: Instant::now(),
             chunk_manager: ChunkManager::new(),
             first_frame: true,
+            last_raycast: RaycastResult::default(),
+            pending_edit: EditCmd::default(),
         })
     }
 
@@ -288,8 +315,8 @@ impl Renderer {
 
     pub fn mark_swapchain_out_of_date(&mut self) { self.out_of_date = true; }
 
-    /// Bootstrap routine: zero out chunk table + indirect buffer + job list.
-    /// (The first frame's tick() will populate both.)
+    /// Bootstrap routine: zero out chunk table + indirect buffer + job list +
+    /// raycast/edit buffers.
     pub fn init_chunk_manager(&mut self) -> Result<()> {
         let chunk_bytes = self.chunk_table.as_bytes();
         for b in chunk_bytes.iter_mut() { *b = 0; }
@@ -297,7 +324,61 @@ impl Renderer {
         for b in indirect_bytes.iter_mut() { *b = 0; }
         let jobs_bytes = self.chunk_jobs_buf.as_bytes();
         for b in jobs_bytes.iter_mut() { *b = 0; }
+        let raycast_bytes = self.raycast_result_buf.as_bytes();
+        for b in raycast_bytes.iter_mut() { *b = 0; }
+        let edit_bytes = self.edit_cmd_buf.as_bytes();
+        for b in edit_bytes.iter_mut() { *b = 0; }
         Ok(())
+    }
+
+    /// Public API for the engine to request a break (left click) at the last raycast hit.
+    pub fn request_break(&mut self) {
+        if self.last_raycast.did_hit == 0 { return; }
+        self.pending_edit = EditCmd {
+            apply_flag: 1,
+            chunk_idx: self.last_raycast.chunk_idx,
+            voxel_x: self.last_raycast.voxel_x,
+            voxel_y: self.last_raycast.voxel_y,
+            voxel_z: self.last_raycast.voxel_z,
+            new_block_id: 0,  // AIR
+            block_id_for_adj: 0,
+            pad: 0,
+        };
+    }
+
+    /// Public API for the engine to request a place (right click) at the last raycast hit.
+    /// `block_id` is the block to place adjacent to the hit voxel (shifted by the face normal).
+    pub fn request_place(&mut self, block_id: u32) {
+        if self.last_raycast.did_hit == 0 { return; }
+        // Offset the placement coord by one along the face normal.
+        const FACE_OFFSETS: [(i32, i32, i32); 6] = [
+            ( 1, 0, 0), (-1, 0, 0),
+            ( 0, 1, 0), ( 0,-1, 0),
+            ( 0, 0, 1), ( 0, 0,-1),
+        ];
+        let normal = self.last_raycast.normal as usize;
+        if normal < 6 {
+            let (dx, dy, dz) = FACE_OFFSETS[normal];
+            // Try to place in neighbor chunk; the edit.comp shader handles local coords,
+            // so for placement we may need to walk to the neighbor chunk.
+            let vx = self.last_raycast.voxel_x as i32 + dx;
+            let vy = self.last_raycast.voxel_y as i32 + dy;
+            let vz = self.last_raycast.voxel_z as i32 + dz;
+            // For v1 simplicity: only place if coords stay within the same chunk.
+            // V2 will resolve cross-chunk placement via neighbor handle lookup.
+            if vx >= 0 && vx < 16 && vy >= 0 && vy < 16 && vz >= 0 && vz < 16 {
+                self.pending_edit = EditCmd {
+                    apply_flag: 1,
+                    chunk_idx: self.last_raycast.chunk_idx,
+                    voxel_x: vx as u32,
+                    voxel_y: vy as u32,
+                    voxel_z: vz as u32,
+                    new_block_id: block_id,
+                    block_id_for_adj: 0,
+                    pad: 0,
+                };
+            }
+        }
     }
 
     fn begin_one_time(&self) -> Result<vk::CommandBuffer> {
@@ -335,18 +416,30 @@ impl Renderer {
 
     pub fn recreate_swapchain(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 { return; }
+        // Skip the recreate if the requested size matches the current one
+        // (winit fires a redundant Resized right after Resumed).
+        if width == self.swapchain_extent.width && height == self.swapchain_extent.height
+           && !self.out_of_date {
+            return;
+        }
         if let Err(e) = self.recreate_swapchain_inner(width, height) {
-            log::warn!("recreate_swapchain: {:?} (continuing; this is expected on WSLg+lavapipe)", e);
+            log::warn!("recreate_swapchain: {:?}", e);
         }
         self.out_of_date = false;
     }
 
     fn recreate_swapchain_inner(&mut self, width: u32, height: u32) -> Result<()> {
         unsafe { self.device.device_wait_idle()?; }
+
+        // Destroy the OLD swapchain and its views BEFORE creating a new one.
+        // Otherwise the surface is still bound and create_swapchain_khr returns
+        // ERROR_NATIVE_WINDOW_IN_USE_KHR.
         for &v in &self.swapchain_views { unsafe { self.device.destroy_image_view(v, None); } }
+        self.swapchain_views.clear();
         unsafe { self.device.destroy_image_view(self.depth_image.view, None); }
         unsafe { self.device.destroy_image(self.depth_image.image, None); }
         unsafe { self.device.free_memory(self.depth_image.mem, None); }
+        unsafe { self.swapchain_ext.destroy_swapchain(self.swapchain, None); }
 
         let (swapchain, swapchain_images, swapchain_format, swapchain_extent)
             = create_swapchain(&self.instance, self.physical_device, &self.device,
@@ -468,15 +561,39 @@ impl Renderer {
             dst.copy_from_slice(bytemuck::bytes_of(&ubo));
         }
 
-        // ----------------- Compute submit (gen + mesh + finalize) -----------------
+        // ----------------- Compute submit (edit + gen + mesh + finalize + raycast) -----------------
         // Single command buffer per frame; synchronous on completion before graphics.
         log::debug!("compute submit: g={} m={} a={}", g, m, a);
-        if self.first_frame || g > 0 || m > 0 || a > 0 {
+
+        // Push pending edit (if any) into the edit_cmd SSBO so edit.comp can consume it.
+        if self.pending_edit.apply_flag != 0 {
+            let edit_bytes = self.edit_cmd_buf.as_bytes();
+            let src = bytemuck::bytes_of(&self.pending_edit);
+            edit_bytes[..src.len()].copy_from_slice(src);
+            self.pending_edit.apply_flag = 0;  // clear CPU side; shader clears its side after consume.
+        }
+
+        if self.first_frame || g > 0 || m > 0 || a > 0 || true {
             let cmd = self.begin_one_time()?;
             unsafe {
                 let dev = &self.device;
                 dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
                     0, std::slice::from_ref(&self.set0), &[]);
+
+                // ---- EDIT pass (consumes pending break/place): 1 invocation.
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.edit_pipeline);
+                let pc = ComputePushConstant { job_count: 1, job_offset: 0 };
+                dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+                    0, bytemuck::bytes_of(&pc));
+                dev.cmd_dispatch(cmd, 1, 1, 1);
+
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                dev.cmd_pipeline_barrier(cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&barrier), &[], &[]);
 
                 // ---- GEN pass: one workgroup per chunk (local_size 16x16x1).
                 if g > 0 {
@@ -523,16 +640,37 @@ impl Renderer {
 
                     let barrier = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ);
+                        .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ);
                     dev.cmd_pipeline_barrier(cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::DRAW_INDIRECT,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         std::slice::from_ref(&barrier), &[], &[]);
                 }
+
+                // ---- RAYCAST pass: 1 workgroup, 1 invocation.
+                // Must come after any terrain/mesh changes so the result reflects the new state.
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.raycast_pipeline);
+                let pc = ComputePushConstant { job_count: 1, job_offset: 0 };
+                dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+                    0, bytemuck::bytes_of(&pc));
+                dev.cmd_dispatch(cmd, 1, 1, 1);
+
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ);
+                dev.cmd_pipeline_barrier(cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&barrier), &[], &[]);
             }
             self.end_one_time(cmd)?;
             self.first_frame = false;
-            log::debug!("compute submit done");
+
+            // Read back the raycast result (host-visible buffer).
+            let raycast_bytes = self.raycast_result_buf.as_bytes();
+            let result: &RaycastResult = bytemuck::from_bytes(&raycast_bytes[..std::mem::size_of::<RaycastResult>()]);
+            self.last_raycast = *result;
         }
 
         // ----------------- Graphics submit -----------------
@@ -698,7 +836,7 @@ impl Drop for Renderer {
             self.device.destroy_sampler(self.sampler, None);
             for buf in [&self.voxel_arena, &self.chunk_table, &self.vertex_ssbo,
                         &self.indirect_buf, &self.block_table_ssbo, &self.frame_ubo,
-                        &self.chunk_jobs_buf] {
+                        &self.chunk_jobs_buf, &self.raycast_result_buf, &self.edit_cmd_buf] {
                 if !buf.mapped.is_null() { self.device.unmap_memory(buf.mem); }
                 self.device.destroy_buffer(buf.buf, None);
                 self.device.free_memory(buf.mem, None);
@@ -1063,7 +1201,7 @@ fn create_descriptors(
     voxel_arena: &Buffer, chunk_table: &Buffer, vertex_ssbo: &Buffer,
     indirect_buf: &Buffer, atlas_image: &Image, block_table_ssbo: &Buffer,
     sampler: &vk::Sampler, frame_ubo: &Buffer, ubo_aligned_size: u64,
-    chunk_jobs_buf: &Buffer,
+    chunk_jobs_buf: &Buffer, raycast_result_buf: &Buffer, edit_cmd_buf: &Buffer,
 ) -> Result<(vk::DescriptorSetLayout, vk::DescriptorSetLayout,
              vk::DescriptorPool, vk::DescriptorSet,
              [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT])> {
@@ -1093,6 +1231,12 @@ fn create_descriptors(
         vk::DescriptorSetLayoutBinding::default()
             .binding(6).descriptor_type(DT::STORAGE_BUFFER).descriptor_count(1)
             .stage_flags(SF::COMPUTE | SF::VERTEX | SF::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(7).descriptor_type(DT::STORAGE_BUFFER).descriptor_count(1)
+            .stage_flags(SF::COMPUTE | SF::VERTEX | SF::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(8).descriptor_type(DT::STORAGE_BUFFER).descriptor_count(1)
+            .stage_flags(SF::COMPUTE),
     ];
     let set0_layout = unsafe {
         device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default()
@@ -1108,7 +1252,7 @@ fn create_descriptors(
     }?;
 
     let pool_sizes = [
-        vk::DescriptorPoolSize::default().ty(DT::STORAGE_BUFFER).descriptor_count(32),
+        vk::DescriptorPoolSize::default().ty(DT::STORAGE_BUFFER).descriptor_count(64),
         vk::DescriptorPoolSize::default().ty(DT::SAMPLER).descriptor_count(4),
         vk::DescriptorPoolSize::default().ty(DT::UNIFORM_BUFFER_DYNAMIC).descriptor_count(4),
     ];
@@ -1142,6 +1286,8 @@ fn create_descriptors(
     let indirect_info = bi(indirect_buf);
     let block_info    = bi(block_table_ssbo);
     let jobs_info     = bi(chunk_jobs_buf);
+    let raycast_info  = bi(raycast_result_buf);
+    let edit_info     = bi(edit_cmd_buf);
     let atlas_info = vk::DescriptorImageInfo::default()
         .sampler(*sampler)
         .image_view(atlas_image.view)
@@ -1168,6 +1314,12 @@ fn create_descriptors(
         vk::WriteDescriptorSet::default()
             .dst_set(set0).dst_binding(6).dst_array_element(0)
             .descriptor_type(DT::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&jobs_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0).dst_binding(7).dst_array_element(0)
+            .descriptor_type(DT::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&raycast_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0).dst_binding(8).dst_array_element(0)
+            .descriptor_type(DT::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&edit_info)),
     ];
     unsafe { device.update_descriptor_sets(&set0_writes, &[]); }
 

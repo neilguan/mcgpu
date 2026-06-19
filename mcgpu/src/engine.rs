@@ -2,13 +2,26 @@
 
 use anyhow::Result;
 use std::time::{Duration, Instant};
-use winit::event::{WindowEvent, ElementState, KeyEvent};
+use winit::event::{WindowEvent, ElementState, KeyEvent, MouseButton};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::Window;
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::camera::{Camera, InputState, update_camera_from_input};
 use crate::gpu::Renderer;
+
+/// Hotbar block palette (selectable from 1..=9 + scroll).
+const HOTBAR: [u32; 9] = [
+    1,  // stone
+    2,  // dirt
+    3,  // grass_block
+    5,  // sand
+    8,  // cobblestone
+    12, // oak_planks
+    27, // glass
+    28, // glowstone
+    58, // magma
+];
 
 pub struct Engine {
     window: Option<Window>,
@@ -18,6 +31,12 @@ pub struct Engine {
     last_frame: Instant,
     mouse_locked: bool,
     closing: bool,
+
+    /// Hotbar selection index 0..8 (corresponding to HOTBAR[i]).
+    hotbar_index: usize,
+    /// Tracks edge transitions on mouse buttons (so we only fire break/place on press).
+    left_clicked: bool,
+    right_clicked: bool,
 }
 
 impl Engine {
@@ -30,6 +49,9 @@ impl Engine {
             last_frame: Instant::now(),
             mouse_locked: false,
             closing: false,
+            hotbar_index: 1,  // dirt by default
+            left_clicked: false,
+            right_clicked: false,
         })
     }
 
@@ -78,39 +100,71 @@ impl EngineHandler for Engine {
             }
             WindowEvent::KeyboardInput { event: KeyEvent { state, physical_key, .. }, .. } => {
                 if let PhysicalKey::Code(code) = physical_key {
-                    if code == KeyCode::Escape && state == ElementState::Pressed {
-                        if self.mouse_locked {
-                            self.mouse_locked = false;
-                            if let Some(w) = &self.window {
-                                w.set_cursor_visible(true);
-                                let _ = w.set_cursor_grab(winit::window::CursorGrabMode::None);
-                            }
-                        } else {
-                            self.closing = true;
-                            elwt.exit();
-                            return None;
-                        }
-                    }
-                    if code == KeyCode::KeyF && state == ElementState::Pressed {
-                        self.mouse_locked = !self.mouse_locked;
-                        if let Some(w) = &self.window {
-                            w.set_cursor_visible(!self.mouse_locked);
-                            let grab = if self.mouse_locked {
-                                winit::window::CursorGrabMode::Confined
+                    if state == ElementState::Pressed {
+                        // Esc unlocks mouse / exits if already unlocked.
+                        if code == KeyCode::Escape {
+                            if self.mouse_locked {
+                                self.mouse_locked = false;
+                                if let Some(w) = &self.window {
+                                    w.set_cursor_visible(true);
+                                    let _ = w.set_cursor_grab(winit::window::CursorGrabMode::None);
+                                }
                             } else {
-                                winit::window::CursorGrabMode::None
-                            };
-                            let _ = w.set_cursor_grab(grab);
+                                self.closing = true;
+                                elwt.exit();
+                                return None;
+                            }
                         }
+                        // F toggles mouse lock.
+                        if code == KeyCode::KeyF {
+                            self.mouse_locked = !self.mouse_locked;
+                            if let Some(w) = &self.window {
+                                w.set_cursor_visible(!self.mouse_locked);
+                                let grab = if self.mouse_locked {
+                                    winit::window::CursorGrabMode::Confined
+                                } else {
+                                    winit::window::CursorGrabMode::None
+                                };
+                                let _ = w.set_cursor_grab(grab);
+                            }
+                        }
+                        // Number keys 1..9 select hotbar slot.
+                        if let KeyCode::Digit1 = code { self.hotbar_index = 0; }
+                        if let KeyCode::Digit2 = code { self.hotbar_index = 1; }
+                        if let KeyCode::Digit3 = code { self.hotbar_index = 2; }
+                        if let KeyCode::Digit4 = code { self.hotbar_index = 3; }
+                        if let KeyCode::Digit5 = code { self.hotbar_index = 4; }
+                        if let KeyCode::Digit6 = code { self.hotbar_index = 5; }
+                        if let KeyCode::Digit7 = code { self.hotbar_index = 6; }
+                        if let KeyCode::Digit8 = code { self.hotbar_index = 7; }
+                        if let KeyCode::Digit9 = code { self.hotbar_index = 8; }
                     }
                     self.input.on_key(code, state);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.input.on_mouse_button(button, state);
+                if !self.mouse_locked { self.input.on_mouse_button(button, state); return None; }
+                let pressed = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left  => self.left_clicked  = self.left_clicked  || pressed,
+                    MouseButton::Right => self.right_clicked = self.right_clicked || pressed,
+                    _ => self.input.on_mouse_button(button, state),
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.input.on_scroll(delta);
+                // Scroll = cycle hotbar.
+                let ly = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                if ly.abs() > 0.0 {
+                    let dir: i32 = if ly > 0.0 { -1 } else { 1 };
+                    let mut i = self.hotbar_index as i32 + dir;
+                    if i < 0 { i = HOTBAR.len() as i32 - 1; }
+                    if i >= HOTBAR.len() as i32 { i = 0; }
+                    self.hotbar_index = i as usize;
+                }
             }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
@@ -143,6 +197,18 @@ impl EngineHandler for Engine {
         }
 
         if let (Some(r), Some(_w)) = (&mut self.renderer, &self.window) {
+            // Drain pending click actions BEFORE rendering this frame so the edit
+            // pass that runs inside render_frame can consume them this frame.
+            if self.left_clicked {
+                r.request_break();
+                self.left_clicked = false;
+            }
+            if self.right_clicked {
+                let block_id = HOTBAR[self.hotbar_index];
+                r.request_place(block_id);
+                self.right_clicked = false;
+            }
+
             if let Err(e) = r.render_frame(&self.camera) {
                 log::error!("render_frame: {e:?}");
                 if r.is_swapchain_out_of_date() {

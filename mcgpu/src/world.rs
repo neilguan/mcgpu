@@ -107,3 +107,35 @@ pub struct ComputePushConstant {
     pub job_count: u32,
     pub job_offset: u32,    // index into chunkJobs.chunkHandles[]
 }
+
+/// Mirrors `struct RaycastResult` in shaders/common.glsl. 32 bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default, Debug)]
+pub struct RaycastResult {
+    pub did_hit: u32,
+    pub chunk_idx: u32,
+    pub voxel_x: u32,
+    pub voxel_y: u32,
+    pub voxel_z: u32,
+    pub normal: u32,
+    pub block_id: u32,
+    pub pad: u32,
+}
+
+pub const RAYCAST_RESULT_SIZE: u64 = std::mem::size_of::<RaycastResult>() as u64;
+
+/// Mirrors `struct EditCmd` in shaders/common.glsl. 32 bytes.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default, Debug)]
+pub struct EditCmd {
+    pub apply_flag: u32,
+    pub chunk_idx: u32,
+    pub voxel_x: u32,
+    pub voxel_y: u32,
+    pub voxel_z: u32,
+    pub new_block_id: u32,
+    pub block_id_for_adj: u32,
+    pub pad: u32,
+}
+
+pub const EDIT_CMD_SIZE: u64 = std::mem::size_of::<EditCmd>() as u64;

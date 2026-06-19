@@ -10,14 +10,21 @@ setlocal enabledelayedexpansion
 set ROOT=%~dp0
 pushd "%ROOT%"
 
-echo === Building shaders (Windows-side glslangValidator from Vulkan SDK) ===
-where /q glslangValidator
-if errorlevel 1 (
-    echo   glslangValidator not on PATH; assuming SPIR-V is up to date.
-    echo   If you want to rebuild shaders, install the Vulkan SDK ^& add %%VULKAN_SDK%%\Bin to PATH,
-    echo   then run:  bash tools\build_shaders.sh
+echo === Building shaders ===
+REM Check if SPIR-V files already exist (prebuilt from the repo).
+if exist "shaders\spirv\gen.comp.spv" (
+    echo   SPIR-V files found; skipping shader compilation.
+    echo   To rebuild after editing GLSL, run: bash tools/build_shaders.sh
 ) else (
-    bash tools\build_shaders.sh
+    REM Try using bash + glslangValidator to compile.
+    where /q bash
+    if errorlevel 1 (
+        echo ERROR: bash not found. Install Git for Windows or WSL.
+        echo   Or manually run: tools\bin\glslangValidator -V --target-env vulkan1.3 -Ishaders shaders\*.glsl
+        popd
+        exit /b 1
+    )
+    bash tools/build_shaders.sh
     if errorlevel 1 (
         echo ERROR: shader build failed
         popd
@@ -25,16 +32,27 @@ if errorlevel 1 (
     )
 )
 
-echo === Building atlas + block table (uses Python) ===
+echo === Building atlas + block table ===
 where /q python
 if errorlevel 1 (
-    echo   Python not found; using committed assets/atlas.png + src/block_table.rs
-) else (
-    python tools\gen_atlas.py
-    if errorlevel 1 (
-        echo ERROR: atlas generation failed
+    if exist "assets\atlas.png" (
+        echo   atlas.png found; skipping generation.
+    ) else (
+        echo ERROR: python not found and atlas.png missing.
+        echo   Install Python or copy assets/atlas.png from the WSL build.
         popd
         exit /b 1
+    )
+) else (
+    if exist "assets\atlas.png" (
+        echo   atlas.png found; skipping generation.
+    ) else (
+        python tools/gen_atlas.py
+        if errorlevel 1 (
+            echo ERROR: atlas generation failed
+            popd
+            exit /b 1
+        )
     )
 )
 
