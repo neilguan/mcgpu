@@ -95,13 +95,18 @@ pub struct FrameUbo {
 pub const FRAME_UBO_SIZE: u64 = std::mem::size_of::<FrameUbo>() as u64;
 
 /// Mirrors `struct BlockInfoSsbo` (used by mesher + frag shader).
+/// 32 bytes per entry (scalar layout). Matches GLSL declaration in mesh.comp / frag.
 #[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable, Default, Debug)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable, Default, Debug)]
 pub struct BlockInfoSsbo {
     pub top: u32,
     pub bottom: u32,
     pub side: u32,
     pub flags: u32,
+    pub emissive: u32,
+    pub tint_top: u32,
+    pub tint_side: u32,
+    pub tint_bottom: u32,
 }
 
 /// Push-constant block for gen/mesh/finalize compute passes (single layout).

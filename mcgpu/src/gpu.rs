@@ -197,10 +197,14 @@ impl Renderer {
             let mut entries: Vec<BlockInfoSsbo> = Vec::with_capacity(block_table::NUM_BLOCK_IDS);
             for def in block_table::BLOCK_DEFS.iter() {
                 entries.push(BlockInfoSsbo {
-                    top:    def.top as u32,
-                    bottom: def.bottom as u32,
-                    side:   def.side as u32,
-                    flags:  def.flags as u32,
+                    top:        def.top as u32,
+                    bottom:     def.bottom as u32,
+                    side:       def.side as u32,
+                    flags:      def.flags as u32,
+                    emissive:   def.emissive as u32,
+                    tint_top:    def.tint_top,
+                    tint_side:   def.tint_side,
+                    tint_bottom: def.tint_bottom,
                 });
             }
             let buf = create_buffer(&instance, physical_device, &device,

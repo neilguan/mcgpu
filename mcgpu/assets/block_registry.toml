@@ -32,6 +32,7 @@ name = "grass_block"
 top = "grass_block_top"
 bottom = "dirt"
 side = "grass_block_side"
+tint_top = "0x79C05A"
 flags = ["solid"]
 
 [[block]]

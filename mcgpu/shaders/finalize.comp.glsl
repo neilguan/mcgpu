@@ -27,7 +27,10 @@ void main() {
     if (chunkIdx >= MAX_CHUNKS) return;
 
     ChunkInfo ci = chunkTable.chunks[chunkIdx];
-    if (ci.state != CS_MESHED) return;
+    // Draw MESHED chunks (fresh mesh) AND DIRTY chunks (edited this frame;
+    // re-mesh queued for next frame, but old mesh vertices are still valid
+    // in the vertex SSBO, so keep drawing them this frame to avoid flicker).
+    if (ci.state != CS_MESHED && ci.state != CS_DIRTY) return;
     if (ci.vertexCount == 0u) return;
 
     // Reserve a slot in the indirect draw buffer (after the 4-uint header).

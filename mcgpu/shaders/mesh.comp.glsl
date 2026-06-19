@@ -24,11 +24,16 @@ layout(push_constant) uniform PC {
 } pc;
 
 // Block table SSBO: indexed by block id.
+// Mirrors src/world.rs BlockInfoSsbo. Scalar layout: each field u32 = 4B, total 32B/entry.
 struct BlockInfoSsbo {
     uint top;
     uint bottom;
     uint side;
     uint flags;
+    uint emissive;
+    uint tint_top;     // packed RGB888 (0xRRGGBB). 0 = no tint. Applied to +Y face.
+    uint tint_side;    // 0 = no tint. Applied to ±X/±Z faces.
+    uint tint_bottom;  // 0 = no tint. Applied to -Y face.
 };
 layout(set = 0, binding = 5, scalar) readonly buffer BlockTableSSBO {
     BlockInfoSsbo entries[];
@@ -163,7 +168,30 @@ uint cornerAO(uint8_t side1, uint8_t side2, uint8_t corner) {
     return 3u - (uint(s1) + uint(s2) + uint(c));
 }
 
-ChunkVertex packVertex(ivec3 world_pos, vec2 uv, uint face, uint ao, uint blockId) {
+// Sky exposure for a voxel: scan straight up from this voxel; if we exit the
+// top of the chunk without hitting any opaque block, the voxel is considered
+// sky-exposed (lit). If any solid is encountered above (within the chunk) or
+// the +Y neighbor's bottom layer has a solid block above us, it's underground
+// (dark). Sufficient approximation of Minecraft's skylight propagation for
+// single-chunk caves; multi-chunk cave columns crossing chunk-Y boundaries
+// may be slightly wrong but the common case is correct.
+uint computeSkyExposed(ChunkInfo ci, ivec3 lp) {
+    for (int dy = 1; dy < int(CHUNK_DIM); ++dy) {
+        int newY = lp.y + dy;
+        if (newY >= int(CHUNK_DIM)) break;  // exited top -> assume sky
+        uint8_t b = sampleVoxelOrNeighbor(ci, lp, ivec3(0, dy, 0));
+        if (b != uint8_t(BLOCK_AIR)) return 0u;
+    }
+    // Sample one cell into the +Y neighbor chunk to catch solid terrain
+    // immediately above our chunk (sampleVoxelOrNeighbor clamps to neighbor's
+    // y=0 layer for any upward offset, so a single probe is meaningful).
+    int upOffset = int(CHUNK_DIM) - lp.y;  // lands at q.y == CHUNK_DIM
+    uint8_t above = sampleVoxelOrNeighbor(ci, lp, ivec3(0, upOffset, 0));
+    if (above != uint8_t(BLOCK_AIR)) return 0u;
+    return 1u;
+}
+
+ChunkVertex packVertex(ivec3 world_pos, vec2 uv, uint face, uint ao, uint blockId, uint sky) {
     ChunkVertex v;
     v.x = world_pos.x;
     v.y = world_pos.y;
@@ -174,7 +202,7 @@ ChunkVertex packVertex(ivec3 world_pos, vec2 uv, uint face, uint ao, uint blockI
       | ((face     & 0x7u)            << 16)
       | ((ao       & 0xFu)            << 19)
       | ((blockId  & 0xFFu)           << 24);
-    v.light = 0u;
+    v.light = sky & 0x1u;  // bit 0 = skylight; bits 1..31 reserved for block-light.
     return v;
 }
 
@@ -201,6 +229,11 @@ void main() {
         uint vIdx = slot * CHUNK_VOL + voxelIndex(lid3);
         uint8_t here = voxelArena.voxels[vIdx];
         if (here == uint8_t(BLOCK_AIR)) continue;
+
+        // Per-voxel skylight: 1 if column above is clear to sky, 0 if any
+        // opaque block overhead (cave ceiling, overhang, etc). Baked into
+        // every emitted vertex of this voxel.
+        uint sky = computeSkyExposed(ci, lp);
 
         for (uint f = 0; f < 6; ++f) {
             uint8_t neighbor = sampleVoxelOrNeighbor(ci, lp, FACE_DIR[f]);
@@ -229,7 +262,7 @@ void main() {
                 uint ao = cornerAO(s1, s2, ccv);
                 vec2 uv = FACE_UV[c];
                 ivec3 wpos = worldBase + lp + FACE_CORNERS[f * 4u + c];
-                corners[c] = packVertex(wpos, uv, f, ao, uint(here));
+                corners[c] = packVertex(wpos, uv, f, ao, uint(here), sky);
             }
 
             // Triangle 1: 0, 1, 2
