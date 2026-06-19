@@ -23,6 +23,7 @@ use crate::chunk_manager::ChunkManager;
 
 // SPIR-V bytecode embedded into the binary at compile time.
 const GEN_COMP_SPV:      &[u8] = include_bytes!("../shaders/spirv/gen.comp.spv");
+const SKY_COMP_SPV:      &[u8] = include_bytes!("../shaders/spirv/sky.comp.spv");
 const MESH_COMP_SPV:     &[u8] = include_bytes!("../shaders/spirv/mesh.comp.spv");
 const FINALIZE_COMP_SPV: &[u8] = include_bytes!("../shaders/spirv/finalize.comp.spv");
 const RAYCAST_COMP_SPV:  &[u8] = include_bytes!("../shaders/spirv/raycast.comp.spv");
@@ -61,11 +62,18 @@ pub struct Image {
 
 struct FrameSync {
     cmd: vk::CommandBuffer,
+    /// Dedicated compute command buffer for this frame's GPU gen/sky/mesh/finalize/raycast.
+    /// Reused every frame after fence wait -- no per-frame alloc.
+    compute_cmd: vk::CommandBuffer,
     fence: vk::Fence,
     /// Binary semaphore signaled by vkAcquireNextImageKHR; waited on by graphics submit.
     image_acquire_sem: vk::Semaphore,
     /// Binary semaphore signaled by graphics submit; waited on by vkQueuePresentKHR.
     render_done_sem: vk::Semaphore,
+    /// Binary semaphore signaled by compute submit; waited on by graphics submit
+    /// (and by next frame's fence implicitly via graphics fence). Lets CPU
+    /// submit graphics without waiting for compute to finish on the CPU side.
+    compute_done_sem: vk::Semaphore,
 }
 
 pub struct Renderer {
@@ -95,6 +103,7 @@ pub struct Renderer {
     pipeline_layout: vk::PipelineLayout,
     graphics_pipeline: vk::Pipeline,
     gen_pipeline: vk::Pipeline,
+    sky_pipeline: vk::Pipeline,
     mesh_pipeline: vk::Pipeline,
     finalize_pipeline: vk::Pipeline,
     raycast_pipeline: vk::Pipeline,
@@ -112,6 +121,7 @@ pub struct Renderer {
     chunk_jobs_buf: Buffer,    // ChunkJobsBuf: MAX_ACTIVE_CHUNKS u32s, host-visible
     raycast_result_buf: Buffer, // RaycastBuf: 32 bytes, host-visible
     edit_cmd_buf: Buffer,        // EditCmd: 32 bytes, host-visible
+    sky_arena: Buffer,            // 1 byte per voxel; skylight cache (bit 0 = sky-exposed)
 
     frame_ubo: Buffer,
     frame_ubo_offsets: [u64; MAX_FRAMES_IN_FLIGHT],
@@ -179,7 +189,9 @@ impl Renderer {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
 
         let chunk_jobs_buf = create_buffer(&instance, physical_device, &device,
-            (MAX_ACTIVE_CHUNKS * 8) as vk::DeviceSize,  // generous; gen+mesh+active lists
+            // Worst case g+m+a = 3 * MAX_ACTIVE_CHUNKS u32 entries (every active
+            // chunk simultaneously new + meshed + active). Round up to 4x for headroom.
+            (MAX_ACTIVE_CHUNKS * 16) as vk::DeviceSize,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
 
@@ -190,6 +202,13 @@ impl Renderer {
 
         let edit_cmd_buf = create_buffer(&instance, physical_device, &device,
             EDIT_CMD_SIZE,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+
+        // Skylight cache: 1 byte per voxel mirror of voxelArena.
+        // Writes by sky.comp, reads by mesh.comp. (MAX_CHUNKS * 4096 = 32 MB.)
+        let sky_arena = create_buffer(&instance, physical_device, &device,
+            (MAX_CHUNKS * CHUNK_VOL) as vk::DeviceSize,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
 
@@ -233,7 +252,7 @@ impl Renderer {
             = create_descriptors(&device, &voxel_arena, &chunk_table, &vertex_ssbo,
                                  &indirect_buf, &atlas_image, &block_table_ssbo,
                                  &sampler, &frame_ubo, ubo_aligned_size, &chunk_jobs_buf,
-                                 &raycast_result_buf, &edit_cmd_buf)?;
+                                 &raycast_result_buf, &edit_cmd_buf, &sky_arena)?;
 
         let compute_push_const_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -248,6 +267,7 @@ impl Renderer {
         let graphics_pipeline = create_graphics_pipeline(&device, pipeline_layout,
             VERT_SPV, FRAG_SPV, swapchain_format)?;
         let gen_pipeline = create_compute_pipeline(&device, pipeline_layout, GEN_COMP_SPV)?;
+        let sky_pipeline = create_compute_pipeline(&device, pipeline_layout, SKY_COMP_SPV)?;
         let mesh_pipeline = create_compute_pipeline(&device, pipeline_layout, MESH_COMP_SPV)?;
         let finalize_pipeline = create_compute_pipeline(&device, pipeline_layout, FINALIZE_COMP_SPV)?;
         let raycast_pipeline = create_compute_pipeline(&device, pipeline_layout, RAYCAST_COMP_SPV)?;
@@ -264,14 +284,23 @@ impl Renderer {
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32))?
         };
+        let compute_cmd_bufs = unsafe {
+            device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+                .command_pool(cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32))?
+        };
         let mut frames = [(); MAX_FRAMES_IN_FLIGHT].map(|_| FrameSync {
             cmd: vk::CommandBuffer::null(),
+            compute_cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
             image_acquire_sem: vk::Semaphore::null(),
             render_done_sem: vk::Semaphore::null(),
+            compute_done_sem: vk::Semaphore::null(),
         });
         for (i, f) in frames.iter_mut().enumerate() {
             f.cmd = cmd_bufs[i];
+            f.compute_cmd = compute_cmd_bufs[i];
             f.fence = unsafe {
                 device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?
             };
@@ -279,6 +308,9 @@ impl Renderer {
                 device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
             };
             f.render_done_sem = unsafe {
+                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+            };
+            f.compute_done_sem = unsafe {
                 device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
             };
         }
@@ -294,12 +326,12 @@ impl Renderer {
             swapchain, swapchain_images, swapchain_views, swapchain_format, swapchain_extent,
             depth_image,
             descriptor_pool, set0_layout, set1_layout, set0, frame_ubo_set,
-            pipeline_layout, graphics_pipeline, gen_pipeline, mesh_pipeline, finalize_pipeline,
+            pipeline_layout, graphics_pipeline, gen_pipeline, sky_pipeline, mesh_pipeline, finalize_pipeline,
             raycast_pipeline, edit_pipeline,
             _compute_push_const_range: compute_push_const_range,
             sampler,
             voxel_arena, chunk_table, vertex_ssbo, indirect_buf, block_table_ssbo, atlas_image,
-            chunk_jobs_buf, raycast_result_buf, edit_cmd_buf,
+            chunk_jobs_buf, raycast_result_buf, edit_cmd_buf, sky_arena,
             frame_ubo, frame_ubo_offsets,
             cmd_pool, frames,
             frame_index: 0, frame_counter: 0,
@@ -575,8 +607,11 @@ impl Renderer {
             dst.copy_from_slice(bytemuck::bytes_of(&ubo));
         }
 
-        // ----------------- Compute submit (edit + gen + mesh + finalize + raycast) -----------------
-        // Single command buffer per frame; synchronous on completion before graphics.
+        // ----------------- Compute submit (edit + gen + sky + mesh + finalize + raycast) -----------------
+        // Single command buffer per frame; CPU does NOT wait for completion --
+        // it signals compute_done_sem[frame_idx], which the graphics submit
+        // waits on. CPU stays free. The fence (waited next frame) guarantees
+        // GPU compute done by the time we read raycast result on the host.
         log::debug!("compute submit: g={} m={} a={}", g, m, a);
 
         // Push pending edit (if any) into the edit_cmd SSBO so edit.comp can consume it.
@@ -587,133 +622,155 @@ impl Renderer {
             self.pending_edit.apply_flag = 0;  // clear CPU side; shader clears its side after consume.
         }
 
-        if self.first_frame || g > 0 || m > 0 || a > 0 || true {
-            let cmd = self.begin_one_time()?;
-            log::debug!("compute cmd begin ok");
-            unsafe {
-                let dev = &self.device;
-                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
-                    0, std::slice::from_ref(&self.set0), &[]);
+        // Always record + submit compute (even if no jobs) so raycast runs
+        // every frame for crosshair/break/place targeting. Cost is tiny when
+        // there are no gen/sky/mesh jobs (just the raycast dispatch).
+        let frame_local_for_compute = self.frame_index;
+        let compute_cmd = self.frames[frame_local_for_compute].compute_cmd;
+        unsafe { self.device.reset_command_buffer(compute_cmd, vk::CommandBufferResetFlags::empty())?; }
+        unsafe {
+            self.device.begin_command_buffer(compute_cmd, &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        }
+        unsafe {
+            let dev = &self.device;
+            dev.cmd_bind_descriptor_sets(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
+                0, std::slice::from_ref(&self.set0), &[]);
 
-                // ---- EDIT pass (consumes pending break/place): 1 invocation.
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.edit_pipeline);
-                let pc = ComputePushConstant { job_count: 1, job_offset: 0 };
-                dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+            // ---- EDIT pass (consumes pending break/place): 1 invocation.
+            dev.cmd_bind_pipeline(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.edit_pipeline);
+            let pc = ComputePushConstant { job_count: 1, job_offset: 0 };
+            dev.cmd_push_constants(compute_cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+                0, bytemuck::bytes_of(&pc));
+            dev.cmd_dispatch(compute_cmd, 1, 1, 1);
+
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            dev.cmd_pipeline_barrier(compute_cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier), &[], &[]);
+
+            // ---- GEN pass: one workgroup per chunk (local_size 16x16x1).
+            if g > 0 {
+                dev.cmd_bind_pipeline(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.gen_pipeline);
+                let pc = ComputePushConstant { job_count: g as u32, job_offset: gen_offset };
+                dev.cmd_push_constants(compute_cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
                     0, bytemuck::bytes_of(&pc));
-                dev.cmd_dispatch(cmd, 1, 1, 1);
-                log::debug!("edit dispatched");
+                dev.cmd_dispatch(compute_cmd, g as u32, 1, 1);
+
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                dev.cmd_pipeline_barrier(compute_cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&barrier), &[], &[]);
+            }
+
+            // ---- SKY pass: 1 workgroup per mesh job (chunks about to be meshed).
+            // Runs on the SAME list as mesh (m) -- those are CS_GENERATED or
+            // CS_DIRTY. Computes per-column skylight into skyArena in O(32)
+            // per column instead of per-voxel O(256) ray scans in mesh.comp.
+            if m > 0 {
+                dev.cmd_bind_pipeline(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.sky_pipeline);
+                let pc = ComputePushConstant { job_count: m as u32, job_offset: mesh_offset };
+                dev.cmd_push_constants(compute_cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+                    0, bytemuck::bytes_of(&pc));
+                dev.cmd_dispatch(compute_cmd, m as u32, 1, 1);
+
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                dev.cmd_pipeline_barrier(compute_cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&barrier), &[], &[]);
+            }
+
+            // ---- MESH pass: one workgroup per chunk (local_size 16x16x16).
+            if m > 0 {
+                dev.cmd_bind_pipeline(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.mesh_pipeline);
+                let pc = ComputePushConstant { job_count: m as u32, job_offset: mesh_offset };
+                dev.cmd_push_constants(compute_cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+                    0, bytemuck::bytes_of(&pc));
+                dev.cmd_dispatch(compute_cmd, m as u32, 1, 1);
 
                 let barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-                dev.cmd_pipeline_barrier(cmd,
+                dev.cmd_pipeline_barrier(compute_cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     std::slice::from_ref(&barrier), &[], &[]);
+            }
 
-                // ---- GEN pass: one workgroup per chunk (local_size 16x16x1).
-                if g > 0 {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.gen_pipeline);
-                    let pc = ComputePushConstant { job_count: g as u32, job_offset: gen_offset };
-                    dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
-                        0, bytemuck::bytes_of(&pc));
-                    dev.cmd_dispatch(cmd, g as u32, 1, 1);
-                    log::debug!("gen dispatched: g={}", g);
-
-                    let barrier = vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ);
-                    dev.cmd_pipeline_barrier(cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        std::slice::from_ref(&barrier), &[], &[]);
-                }
-
-                // ---- MESH pass: one workgroup per chunk (local_size 16x16x16).
-                if m > 0 {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.mesh_pipeline);
-                    let pc = ComputePushConstant { job_count: m as u32, job_offset: mesh_offset };
-                    dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
-                        0, bytemuck::bytes_of(&pc));
-                    dev.cmd_dispatch(cmd, m as u32, 1, 1);
-                    log::debug!("mesh dispatched: m={}", m);
-
-                    let barrier = vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-                    dev.cmd_pipeline_barrier(cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        std::slice::from_ref(&barrier), &[], &[]);
-                }
-
-                // ---- FINALIZE pass: 64 invocations per workgroup.
-                if a > 0 {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.finalize_pipeline);
-                    let pc = ComputePushConstant { job_count: a as u32, job_offset: active_offset };
-                    dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
-                        0, bytemuck::bytes_of(&pc));
-                    let wg = ((a as u32) + 63) / 64;
-                    dev.cmd_dispatch(cmd, wg, 1, 1);
-                    log::debug!("finalize dispatched: a={} wg={}", a, wg);
-
-                    let barrier = vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ);
-                    dev.cmd_pipeline_barrier(cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        std::slice::from_ref(&barrier), &[], &[]);
-                }
-
-                // ---- RAYCAST pass: 1 workgroup, 1 invocation.
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.raycast_pipeline);
-
-                // Bind set 1 (FrameUbo) -- raycast reads frame.camPos + invViewProj.
-                let offset_u32 = self.frame_ubo_offsets[frame_idx] as u32;
-                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
-                    1, std::slice::from_ref(&self.frame_ubo_set[frame_idx]),
-                    std::slice::from_ref(&offset_u32));
-
-                let pc = ComputePushConstant { job_count: 1, job_offset: 0 };
-                dev.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+            // ---- FINALIZE pass: 64 invocations per workgroup.
+            if a > 0 {
+                dev.cmd_bind_pipeline(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.finalize_pipeline);
+                let pc = ComputePushConstant { job_count: a as u32, job_offset: active_offset };
+                dev.cmd_push_constants(compute_cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
                     0, bytemuck::bytes_of(&pc));
-                dev.cmd_dispatch(cmd, 1, 1, 1);
-                log::debug!("raycast dispatched");
+                let wg = ((a as u32) + 63) / 64;
+                dev.cmd_dispatch(compute_cmd, wg, 1, 1);
 
                 let barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ);
-                dev.cmd_pipeline_barrier(cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+                    .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ);
+                dev.cmd_pipeline_barrier(compute_cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     std::slice::from_ref(&barrier), &[], &[]);
             }
-            log::debug!("end_one_time calling");
-            self.end_one_time(cmd)?;
-            self.first_frame = false;
 
-            // Read back the raycast result (host-visible buffer).
-            let raycast_bytes = self.raycast_result_buf.as_bytes();
-            let result: &RaycastResult = bytemuck::from_bytes(&raycast_bytes[..std::mem::size_of::<RaycastResult>()]);
-            self.last_raycast = *result;
-            log::debug!("raycast readback: did_hit={}", self.last_raycast.did_hit);
+            // ---- RAYCAST pass: 1 workgroup, 1 invocation.
+            dev.cmd_bind_pipeline(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.raycast_pipeline);
 
-            // Diagnostic: dump a few chunk states to see if gen actually ran.
-            {
-                let bytes = self.chunk_table.as_bytes();
-                let ptr = bytes.as_ptr() as *const ChunkInfo;
-                let len = bytes.len() / std::mem::size_of::<ChunkInfo>();
-                let table: &[ChunkInfo] = unsafe { std::slice::from_raw_parts(ptr, len) };
-                let mut counts = [0u32; 8];
-                for ci in table.iter().take(300) {
-                    if ci.state < 8 { counts[ci.state as usize] += 1; }
-                }
-                log::debug!("chunk states: EMPTY={} GENING={} GENED={} MESHING={} MESHED={} DIRTY={} PENDING={}",
-                    counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
-            }
+            // Bind set 1 (FrameUbo) -- raycast reads frame.camPos + invViewProj.
+            let offset_u32 = self.frame_ubo_offsets[frame_local_for_compute] as u32;
+            dev.cmd_bind_descriptor_sets(compute_cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
+                1, std::slice::from_ref(&self.frame_ubo_set[frame_local_for_compute]),
+                std::slice::from_ref(&offset_u32));
+
+            let pc = ComputePushConstant { job_count: 1, job_offset: 0 };
+            dev.cmd_push_constants(compute_cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE,
+                0, bytemuck::bytes_of(&pc));
+            dev.cmd_dispatch(compute_cmd, 1, 1, 1);
+
+            // Host-read barrier so we can read the raycast result next frame
+            // (after fence wait), without blocking the CPU this frame.
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            dev.cmd_pipeline_barrier(compute_cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier), &[], &[]);
+
+            self.device.end_command_buffer(compute_cmd)?;
         }
+
+        // Submit compute: signals compute_done_sem[frame_idx], no CPU wait.
+        let compute_signal_sems = [self.frames[frame_local_for_compute].compute_done_sem];
+        let compute_submits = [vk::SubmitInfo::default()
+            .command_buffers(std::slice::from_ref(&compute_cmd))
+            .signal_semaphores(&compute_signal_sems)];
+        unsafe {
+            self.device.queue_submit(self.queue, &compute_submits, vk::Fence::null())?;
+        }
+        self.first_frame = false;
+
+        // Read back the PREVIOUS frame's raycast result -- safe because we
+        // waited on this frame_idx's fence at the top of render_frame, which
+        // was signaled by the previous frame's graphics submit (which itself
+        // waited on the previous compute_done_sem). 1-frame latency is fine
+        // for break/place targeting.
+        let raycast_bytes = self.raycast_result_buf.as_bytes();
+        let result: &RaycastResult = bytemuck::from_bytes(&raycast_bytes[..std::mem::size_of::<RaycastResult>()]);
+        self.last_raycast = *result;
+        log::debug!("raycast readback (1-frame stale): did_hit={}", self.last_raycast.did_hit);
 
         // ----------------- Graphics submit -----------------
         // Acquire next image. The image_acquire_sem signals when acquire is complete;
@@ -835,10 +892,18 @@ impl Renderer {
         unsafe { self.device.end_command_buffer(cmd)?; }
         log::debug!("graphics_cmd recorded: end");
 
-        // Submit with: wait on image_acquire_sem before drawing, then signal render_done_sem.
-        // The fence waits for command completion; render_done_sem is consumed by present.
-        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let wait_sems = [frame.image_acquire_sem];
+        // Submit with: wait on image_acquire_sem before drawing AND on
+        // compute_done_sem before reading SSBOs/indirect draw, then signal
+        // render_done_sem + fence. CPU has not waited on compute -- the GPU
+        // handles the dependency via the semaphore.
+        let wait_stages = [
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,  // image_acquire_sem
+            vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,  // compute_done_sem
+        ];
+        let wait_sems = [
+            frame.image_acquire_sem,
+            frame.compute_done_sem,
+        ];
         let signal_sems = [frame.render_done_sem];
         let submits = [vk::SubmitInfo::default()
             .command_buffers(std::slice::from_ref(&cmd))
@@ -874,6 +939,7 @@ impl Drop for Renderer {
                 self.device.destroy_fence(f.fence, None);
                 self.device.destroy_semaphore(f.image_acquire_sem, None);
                 self.device.destroy_semaphore(f.render_done_sem, None);
+                self.device.destroy_semaphore(f.compute_done_sem, None);
             }
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_command_pool(self.cmd_pool, None);
@@ -882,12 +948,14 @@ impl Drop for Renderer {
             self.device.destroy_descriptor_set_layout(self.set1_layout, None);
             self.device.destroy_pipeline(self.graphics_pipeline, None);
             self.device.destroy_pipeline(self.gen_pipeline, None);
+            self.device.destroy_pipeline(self.sky_pipeline, None);
             self.device.destroy_pipeline(self.mesh_pipeline, None);
             self.device.destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_sampler(self.sampler, None);
             for buf in [&self.voxel_arena, &self.chunk_table, &self.vertex_ssbo,
                         &self.indirect_buf, &self.block_table_ssbo, &self.frame_ubo,
-                        &self.chunk_jobs_buf, &self.raycast_result_buf, &self.edit_cmd_buf] {
+                        &self.chunk_jobs_buf, &self.raycast_result_buf, &self.edit_cmd_buf,
+                        &self.sky_arena] {
                 if !buf.mapped.is_null() { self.device.unmap_memory(buf.mem); }
                 self.device.destroy_buffer(buf.buf, None);
                 self.device.free_memory(buf.mem, None);
@@ -1325,6 +1393,7 @@ fn create_descriptors(
     indirect_buf: &Buffer, atlas_image: &Image, block_table_ssbo: &Buffer,
     sampler: &vk::Sampler, frame_ubo: &Buffer, ubo_aligned_size: u64,
     chunk_jobs_buf: &Buffer, raycast_result_buf: &Buffer, edit_cmd_buf: &Buffer,
+    sky_arena: &Buffer,
 ) -> Result<(vk::DescriptorSetLayout, vk::DescriptorSetLayout,
              vk::DescriptorPool, vk::DescriptorSet,
              [vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT])> {
@@ -1359,6 +1428,9 @@ fn create_descriptors(
         vk::DescriptorSetLayoutBinding::default()
             .binding(8).descriptor_type(DT::STORAGE_BUFFER).descriptor_count(1)
             .stage_flags(SF::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(9).descriptor_type(DT::STORAGE_BUFFER).descriptor_count(1)
+            .stage_flags(SF::COMPUTE),
     ];
     let set0_layout = unsafe {
         device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default()
@@ -1374,7 +1446,7 @@ fn create_descriptors(
     }?;
 
     let pool_sizes = [
-        vk::DescriptorPoolSize::default().ty(DT::STORAGE_BUFFER).descriptor_count(64),
+        vk::DescriptorPoolSize::default().ty(DT::STORAGE_BUFFER).descriptor_count(72),
         vk::DescriptorPoolSize::default().ty(DT::COMBINED_IMAGE_SAMPLER).descriptor_count(4),
         vk::DescriptorPoolSize::default().ty(DT::UNIFORM_BUFFER_DYNAMIC).descriptor_count(4),
     ];
@@ -1410,6 +1482,7 @@ fn create_descriptors(
     let jobs_info     = bi(chunk_jobs_buf);
     let raycast_info  = bi(raycast_result_buf);
     let edit_info     = bi(edit_cmd_buf);
+    let sky_arena_info = bi(sky_arena);
     let atlas_info = vk::DescriptorImageInfo::default()
         .sampler(*sampler)
         .image_view(atlas_image.view)
@@ -1442,6 +1515,9 @@ fn create_descriptors(
         vk::WriteDescriptorSet::default()
             .dst_set(set0).dst_binding(8).dst_array_element(0)
             .descriptor_type(DT::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&edit_info)),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set0).dst_binding(9).dst_array_element(0)
+            .descriptor_type(DT::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&sky_arena_info)),
     ];
     unsafe { device.update_descriptor_sets(&set0_writes, &[]); }
 

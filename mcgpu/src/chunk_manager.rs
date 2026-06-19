@@ -13,8 +13,23 @@ use glam::{IVec3, UVec3};
 
 use crate::world::*;
 
-pub const RENDER_RADIUS: i32 = 4;  // was 6; smaller for first WSL smoke tests
-pub const EVICT_RADIUS: i32 = RENDER_RADIUS + 2;
+// Chunk loading uses a CYLINDER, not a sphere. Vertical chunks above/below
+// the player are mostly wasted (sky = air, deep = unexposed internal stone),
+// so we keep the vertical slab thin while pushing the horizontal disk far.
+// Minecraft does the same: "simulation distance" horizontal, 4 chunks slab
+// vertical by default.
+//
+//   RENDER_RADIUS_HORIZ = 24 chunks  -> 384 blocks horizontal view
+//   RENDER_RADIUS_VERT  = 4  chunks  -> 64 blocks vertical (above & below)
+//   EVICT_RADIUS_HORIZ  = 26 chunks
+//   EVICT_RADIUS_VERT   = 6  chunks
+//
+// Total active chunks ~ 15544 (disk r=24 + slab 9 layers), fits
+// MAX_ACTIVE_CHUNKS=16384 comfortably.
+pub const RENDER_RADIUS_HORIZ: i32 = 24;
+pub const RENDER_RADIUS_VERT:  i32 = 4;
+pub const EVICT_RADIUS_HORIZ:  i32 = RENDER_RADIUS_HORIZ + 2;
+pub const EVICT_RADIUS_VERT:   i32 = RENDER_RADIUS_VERT + 2;
 
 pub const NEIGHBOR_OFFSETS: [IVec3; 6] = [
     IVec3::new( 1, 0, 0),  // +X, face=0
@@ -68,9 +83,17 @@ impl ChunkManager {
         self.active_list.clear();
         self.last_player_chunk = player_chunk;
 
-        // ---- Phase A: evict chunks outside EVICT_RADIUS.
+        // ---- Phase A: evict chunks outside the EVICT cylinder.
+        // Horizontal distance = max(|dx|,|dz|); vertical distance = |dy|.
+        // We use Chebyshev (square) horizontal for simplicity -- a true disk
+        // would prune corner chunks but adds sqrt per check. Square is close
+        // enough and lets the fog hide the (very small) corner pop.
         let to_evict: Vec<IVec3> = self.coord_to_handle.keys()
-            .filter(|&&c| (c - player_chunk).abs().max_element() > EVICT_RADIUS)
+            .filter(|&&c| {
+                let off = c - player_chunk;
+                off.x.abs().max(off.z.abs()) > EVICT_RADIUS_HORIZ
+                    || off.y.abs() > EVICT_RADIUS_VERT
+            })
             .copied()
             .collect();
         for c in to_evict {
@@ -88,15 +111,20 @@ impl ChunkManager {
             }
         }
 
-        // ---- Phase B: allocate chunks within RENDER_RADIUS (sphere, all 3 axes).
+        // ---- Phase B: allocate chunks within RENDER cylinder (disk in x,z,
+        // slab in y). Same Chebyshev horizontal as eviction for symmetry.
         let mut new_chunks: Vec<u32> = Vec::new();
-        let r2 = (RENDER_RADIUS as i32).pow(2);
-        for x in -RENDER_RADIUS..=RENDER_RADIUS {
-            for y in -RENDER_RADIUS..=RENDER_RADIUS {
-                for z in -RENDER_RADIUS..=RENDER_RADIUS {
-                    let off = IVec3::new(x, y, z);
-                    if off.length_squared() > r2 { continue; }
-                    let c = player_chunk + off;
+        for x in -RENDER_RADIUS_HORIZ..=RENDER_RADIUS_HORIZ {
+            for z in -RENDER_RADIUS_HORIZ..=RENDER_RADIUS_HORIZ {
+                if x.abs() > RENDER_RADIUS_HORIZ || z.abs() > RENDER_RADIUS_HORIZ { continue; }
+                let off = IVec3::new(x, 0, z);
+                let c = player_chunk + off;
+                if self.coord_to_handle.contains_key(&c) { continue; }
+                if self.free_slots.is_empty() { break; }
+
+                // Allocate the full vertical column at this (x,z) in one pass.
+                for y in -RENDER_RADIUS_VERT..=RENDER_RADIUS_VERT {
+                    let c = IVec3::new(c.x, player_chunk.y + y, c.z);
                     if self.coord_to_handle.contains_key(&c) { continue; }
                     if self.free_slots.is_empty() { break; }
 

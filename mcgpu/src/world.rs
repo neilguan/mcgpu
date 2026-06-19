@@ -8,9 +8,15 @@ use glam::IVec3;
 pub const CHUNK_DIM: usize = 16;
 pub const CHUNK_VOL: usize = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM; // 4096
 pub const MAX_CHUNKS: usize = 8192;
-pub const MAX_ACTIVE_CHUNKS: usize = 256;
-pub const MAX_VERTS_PER_CHUNK: usize = 98304;
-pub const MAX_VERTS: usize = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;  // ~25M verts (~500MB)
+// Bumped to 16384 so RENDER_RADIUS_HORIZ=24 cylinder (~15544 chunks) fits.
+// Player visible distance ~384 blocks horizontal, 64 vertical.
+pub const MAX_ACTIVE_CHUNKS: usize = 16384;
+// 6144 quads per chunk (24k verts) is generous for any natural terrain chunk;
+// pathological fully-exposed chunks (checkerboards) will early-out gracefully.
+// Total vertex SSBO = 16384 * 24576 * 20B ~= 8 GB (worst case; realistic usage
+// ~1-2 GB since most chunks use far fewer than the per-chunk cap).
+pub const MAX_VERTS_PER_CHUNK: usize = 24576;
+pub const MAX_VERTS: usize = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;  // ~400M verts
 
 // Chunk state machine on GPU
 pub const CS_EMPTY: u32           = 0;

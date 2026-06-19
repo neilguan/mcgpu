@@ -100,10 +100,13 @@ void main() {
 
     vec3 color = albedo.rgb * shading * tint;
 
-    // Exponential fog: blend to fog color with distance from camera.
+    // Linear fog (Minecraft-style): clear until ~70% of render distance, then
+    // ramps to fully fogged at the render boundary so newly-loaded chunks
+    // pop in hidden by fog. Tuned for RENDER_RADIUS_HORIZ=24 -> 384 block view.
+    const float FOG_START = 256.0;  // blocks
+    const float FOG_END   = 384.0;
     float dist = length(v_worldPos - frame.camPos.xyz);
-    float fogFactor = 1.0 - exp(-0.0015 * dist * dist * 0.0005);
-    fogFactor = clamp(fogFactor, 0.0, 1.0);
+    float fogFactor = clamp((dist - FOG_START) / (FOG_END - FOG_START), 0.0, 1.0);
     color = mix(color, frame.fogColorSunDir.xyz, fogFactor);
 
     // Discard transparent fragments (cutout for leaves, glass edges, etc.)

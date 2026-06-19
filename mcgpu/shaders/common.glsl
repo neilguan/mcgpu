@@ -20,9 +20,9 @@ const uint CHUNK_DIM     = 16;            // 16x16x16 voxels per sub-chunk
 const uint CHUNK_VOL     = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
 const uint MAX_CHUNKS          = 8192;   // arena slot pool (32 MB voxel SSBO)
-const uint MAX_ACTIVE_CHUNKS   = 256;     // simultaneous vert-budget ceiling
-const uint MAX_VERTS_PER_CHUNK = 98304;   // 4096 voxels × 6 faces × 4 verts (max possible)
-const uint MAX_VERTS          = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
+const uint MAX_ACTIVE_CHUNKS   = 16384;  // simultaneous vert-budget ceiling
+const uint MAX_VERTS_PER_CHUNK = 24576;  // ~6144 quads; pathological chunks early-out
+const uint MAX_VERTS          = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;  // ~400M verts
 
 // Chunk state machine (CPU + GPU agree on these)
 const uint CS_EMPTY            = 0;
@@ -42,6 +42,12 @@ const uint BLOCK_AIR           = 0;
 layout(set = 0, binding = 0, scalar) buffer VoxelArena {
     uint8_t voxels[];                       // CHANGE r to u8; accesses via uint8_t(x)
 } voxelArena;
+
+// Set 0, binding 9: skylight storage (1 byte per voxel; bit 0 = sky-exposed).
+// Mirrors voxelArena layout. Written by sky.comp, read by mesh.comp.
+layout(set = 0, binding = 9, scalar) buffer SkyArena {
+    uint8_t sky[];
+} skyArena;
 
 // Set 0, binding 1: chunk index metadata
 struct ChunkInfo {
