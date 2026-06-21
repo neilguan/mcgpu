@@ -184,16 +184,18 @@ describe('bug_hunt_48: mesh.wgsl source has swap_uv fix', () => {
 // Greedy refactor mistakenly wrapped them with projectOffset(axis, ...) →
 // shuffled offset components → samples wrong cubes → AO reads garbage.
 describe('bug_hunt_49: AO_OFFSETS sampled in xyz space (no projection)', () => {
-    const src = readFileSync(join(SHADERS, 'mesh.wgsl'), 'utf8');
+    // bug_hunt_53: AO moved from mesh (baked per-vertex) to frag (per-fragment).
+    // Source of AO sampling is now frag.wgsl, not mesh.wgsl.
+    const src = readFileSync(join(SHADERS, 'frag.wgsl'), 'utf8');
 
     it('AO_OFFSETS read directly (no projectOffset wrapper)', () => {
-        // Pattern: `let ao_offN = AO_OFFSETS[...];` (direct array read).
-        expect(src).toMatch(/let ao_off\d = AO_OFFSETS\[/);
+        // Pattern: `AO_OFFSETS[base + Nu]` (direct array read, no projection).
+        expect(src).toMatch(/AO_OFFSETS\[base \+ \du\]/);
     });
 
-    it('projectOffset function removed from AO sampling path', () => {
+    it('projectOffset function not in frag AO path', () => {
         // The buggy form: projectOffset(axis, AO_OFFSETS[...])
-        expect(src).not.toMatch(/projectOffset\(\s*axis,\s*AO_OFFSETS\[/);
+        expect(src).not.toMatch(/projectOffset\(.*AO_OFFSETS/);
     });
 });
 
@@ -245,16 +247,17 @@ describe('bug_hunt_50: packed_uv_face uses u16 UV (max 256), not u8 (max 1.0)', 
         expect(meshSrc).not.toMatch(/uv\.y\s*\*\s*255\.0/);
     });
 
-    it('mesh.wgsl moves face/ao/blockId out of packed_uv_face into light field', () => {
-        // Old layout bit-pattern shifts in packed_uv_face: << 16 (face), << 19 (ao), << 24 (blockId).
-        // New layout: << 16u is reused legitimately for v-axis u16 UV (not face).
-        // Require the NEW light-field shifts: face<<4u, ao<<7u, blockId<<11u.
+    it('mesh.wgsl moves face/blockId out of packed_uv_face into light field', () => {
+        // bug_hunt_53: ao removed (computed per-frag). New light layout:
+        //   sky:4 | face:3 | blockId:8 | reserved:17
+        // Require the NEW light-field shifts: face<<4u, blockId<<7u.
         expect(meshSrc).toMatch(/face.*<<\s*4u/);
-        expect(meshSrc).toMatch(/ao.*<<\s*7u/);
-        expect(meshSrc).toMatch(/blockId.*<<\s*11u/);
+        expect(meshSrc).toMatch(/blockId.*<<\s*7u/);
         // Old face/ao/blockId shifts in packed_uv_face MUST be gone:
         expect(meshSrc).not.toMatch(/<<\s*19u/);
         expect(meshSrc).not.toMatch(/<<\s*24u/);
+        // bug_hunt_53: ao no longer packed into light:
+        expect(meshSrc).not.toMatch(/ao.*<<\s*7u/);
     });
 
     it('vert.wgsl unpacks UV with / 256.0 from u16 (not / 255.0 from u8)', () => {
@@ -265,12 +268,81 @@ describe('bug_hunt_50: packed_uv_face uses u16 UV (max 256), not u8 (max 1.0)', 
         expect(vertSrc).toMatch(/0xFFFFu/);
     });
 
-    it('vert.wgsl reads face/ao/blockId from light field, not packed_uv_face', () => {
-        // In vert.wgsl, the old code derives face/ao/blockId from `uf`
-        // (packed_uv_face alias). bug_hunt_50 fix moves them to `light` field.
-        // Require the new source pattern: read light field, shift by new bits.
+    it('vert.wgsl reads face/blockId from light field (no ao, no packed_uv_face)', () => {
+        // bug_hunt_53: ao removed from light layout.
+        // Require the source pattern: read light field, shift by new bits.
         expect(vertSrc).toMatch(/face\s*=\s*.*>>\s*4u/);
-        expect(vertSrc).toMatch(/ao\s*=\s*.*>>\s*7u/);
-        expect(vertSrc).toMatch(/blockId\s*=\s*.*>>\s*11u/);
+        expect(vertSrc).toMatch(/blockId\s*=\s*.*>>\s*7u/);
+        expect(vertSrc).not.toMatch(/ao\s*=\s*.*>>\s*7u/);
+    });
+});
+
+// bug_hunt_53: per-fragment AO. Move AO computation from mesh (baked per-vertex)
+// to frag (computed per-pixel using voxelArena + chunkIdx). Drops AO from
+// packed_uv_face/light layout; adds chunkIdx field to ChunkVertex (20→24B).
+describe('bug_hunt_53: per-fragment AO via voxelArenaRO + chunkIdx', () => {
+    const meshSrc = readFileSync(join(SHADERS, 'mesh.wgsl'), 'utf8');
+    const fragSrc = readFileSync(join(SHADERS, 'frag.wgsl'), 'utf8');
+    const vertSrc = readFileSync(join(SHADERS, 'vert.wgsl'), 'utf8');
+    const commonSrc = readFileSync(join(SHADERS, 'common.wgsl'), 'utf8');
+
+    it('mesh.wgsl writes chunkIdx into ChunkVertex (new field, not ao)', () => {
+        // packVertex writes a chunkIdx field. Source pattern: v.chunkIdx = ...
+        expect(meshSrc).toMatch(/v\.chunkIdx\s*=/);
+    });
+
+    it('mesh.wgsl no longer bakes AO into packed_uv_face (drops ao from light field)', () => {
+        // Old layout: light = sky:4 | face:3 | ao:4 | blockId:8
+        // New layout: light = sky:4 | face:3 | blockId:8 (ao removed, computed in frag)
+        // Require ao NO LONGER appears in light packing.
+        expect(meshSrc).not.toMatch(/ao\s*&\s*0xFu.*<<\s*7u/);
+        expect(meshSrc).not.toMatch(/<<\s*7u.*ao/);
+    });
+
+    it('common.wgsl: ChunkVertex struct has 6 u32 fields including chunkIdx', () => {
+        // struct body should contain chunkIdx declaration.
+        const start = commonSrc.indexOf('struct ChunkVertex');
+        expect(start).toBeGreaterThan(-1);
+        const end = commonSrc.indexOf('};', start);
+        const structBody = commonSrc.substring(start, end);
+        expect(structBody).toContain('chunkIdx');
+        // Count fields — should be 6 (x, y, z, packed_uv_face, light, chunkIdx).
+        const fields = structBody.match(/^\s*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*[a-z]/gm) || [];
+        expect(fields.length).toBe(6);
+    });
+
+    it('common.wgsl: AO_OFFSETS + FACE_DIR + cornerAO moved here (shared mesh+frag)', () => {
+        // bug_hunt_53: frag.wgsl needs AO_OFFSETS + FACE_DIR + cornerAO to compute
+        // per-frag AO. These consts live in mesh.wgsl currently; move to common.
+        expect(commonSrc).toContain('AO_OFFSETS');
+        expect(commonSrc).toContain('cornerAO');
+    });
+
+    it('common.wgsl: voxelArenaRO (read-only) declared for FRAGMENT stage', () => {
+        // New binding 13: read-only voxelArena for fragment shader.
+        expect(commonSrc).toMatch(/@group\(0\)\s*@binding\(13\)\s*var<storage,\s*read>\s*voxelArenaRO/);
+    });
+
+    it('common.wgsl: chunkTableRO (read-only) declared for FRAGMENT stage', () => {
+        // New binding 14: read-only chunkTable for fragment shader to look up
+        // the slot for a given chunkIdx.
+        expect(commonSrc).toMatch(/@group\(0\)\s*@binding\(14\)\s*var<storage,\s*read>\s*chunkTableRO/);
+    });
+
+    it('frag.wgsl: per-fragment AO function samples voxelArenaRO via chunkIdx', () => {
+        // Frag has a per-frag AO computation function or inline code that:
+        // 1. Looks up chunk slot via chunkTableRO[chunkIdx].slot
+        // 2. Samples voxelArenaRO for occluder cubes
+        // 3. Calls cornerAO + bilinear interp
+        expect(fragSrc).toMatch(/chunkTableRO|voxelArenaRO/);
+        expect(fragSrc).toContain('cornerAO');
+    });
+
+    it('vert.wgsl: passes chunkIdx to frag via new VsOut flat field', () => {
+        expect(vertSrc).toMatch(/out\.chunkIdx\s*=/);
+    });
+
+    it('frag.wgsl: receives chunkIdx (flat) and uses it for AO lookup', () => {
+        expect(fragSrc).toMatch(/in\.chunkIdx/);
     });
 });

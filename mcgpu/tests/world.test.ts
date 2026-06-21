@@ -73,9 +73,9 @@ describe('struct byte sizes match WGSL layout', () => {
         expect(W.CHUNK_INFO_BYTES).toBe(64);
     });
 
-    it('ChunkVertex = 20B (5 u32 fields)', () => {
-        expect(W.CHUNK_VERTEX_U32).toBe(5);
-        expect(W.CHUNK_VERTEX_BYTES).toBe(20);
+    it('ChunkVertex = 24B (6 u32 fields, bug_hunt_53: +chunkIdx for per-frag AO)', () => {
+        expect(W.CHUNK_VERTEX_U32).toBe(6);
+        expect(W.CHUNK_VERTEX_BYTES).toBe(24);
     });
 
     it('DrawCmd = 16B (4 u32 fields, matches WGPU drawIndirect buffer layout)', () => {

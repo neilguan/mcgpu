@@ -13,16 +13,12 @@ export const CHUNK_VOL = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
 // ponytail: WebGPU maxBufferSize cap on this adapter = 2GiB (=2147483648).
 //   MAX_CHUNKS (voxel arena + chunkTable + heightmaps) = 16384 * ~17KB ≈ 256MB+1MB+16MB (cheap)
-//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 6553 * 16384 verts * 20B = 2,147,635,200 ≈ 2GiB (adapter cap)
-// MAX_ACTIVE_CHUNKS matches full-cube alloc count for r=9 ry=8 (19·19·17=6137)
-// so job-list + drawBuf + vertex SSBO never overflow.
-// bug_hunt_4: MAX_VERTS_PER_CHUNK=16384 (2730 faces — covers surface chunks).
-// bug_hunt_17: original r=8 dy=17 = 4913 * 16384 * 20 = 1.6GiB → adapter
-// rejected requestDevice (then-1GiB assumption). Fix: bump MAX_CHUNKS,
-// MAX_ACTIVE_CHUNKS to saturate adapter's actual 2GiB cap. Cube (6137) ≤
-// pool (6553) so no slot-pool/spill needed.
+//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 5461 * 16384 verts * 24B = 2,147,450,368 ≈ 2GiB (adapter cap)
+// bug_hunt_53: ChunkVertex 20→24B (+chunkIdx for per-frag AO) reduced cap from
+// 6553 to 5461. r=9 ry=8 cube = 6137 chunks > 5461 → cube no longer fits.
+// Render radius must drop until per-frag AO proven worth re-enabling larger pool.
 export const MAX_CHUNKS = 16384;
-export const MAX_ACTIVE_CHUNKS = 6553;
+export const MAX_ACTIVE_CHUNKS = 5461;
 export const MAX_VERTS_PER_CHUNK = 16384;
 export const MAX_VERTS = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 
@@ -138,17 +134,21 @@ export const CI_OFFSET = {
 // Tests assert CHUNK_INFO_BYTES == 64. _pad0 in wgsl would push it to 68, breaking
 // the test. Remove _pad0 from shaders/common.wgsl ChunkInfo declaration.
 
-// ChunkVertex: 20 bytes = 5 u32 fields.
-export const CHUNK_VERTEX_U32 = 5;
+// ChunkVertex: 24 bytes = 6 u32 fields.
+// bug_hunt_53: +chunkIdx for per-frag AO. Was 20B (5 u32); frag needs to
+// look up voxelArena slot per-fragment, so each vert carries its owning
+// chunk's handle. Compute per-frag AO in frag shader (no more baked vertex AO).
+export const CHUNK_VERTEX_U32 = 6;
 export const CHUNK_VERTEX_BYTES = CHUNK_VERTEX_U32 * 4;
 export interface ChunkVertexFields {
     x: number;
     y: number;
     z: number;
-    packed_uv_face: number;  // u:8 | v:8 | face:3 | ao:4 | block_id:8
-    light: number;
+    packed_uv_face: number;  // bug_hunt_50: u16 UV u + u16 UV v (was u8+extras)
+    light: number;           // bug_hunt_53: sky:4 | face:3 | blockId:8 (ao moved to frag)
+    chunkIdx: number;        // bug_hunt_53: owning chunk handle for frag-stage voxelArena lookup
 }
-export const CV_OFFSET = { x: 0, y: 1, z: 2, packed_uv_face: 3, light: 4 };
+export const CV_OFFSET = { x: 0, y: 1, z: 2, packed_uv_face: 3, light: 4, chunkIdx: 5 };
 
 // DrawCmd: 16 bytes = 4 u32 fields (matches WGPUBufferUsage.INDIRECT drawIndirect layout).
 export const DRAW_CMD_U32 = 4;

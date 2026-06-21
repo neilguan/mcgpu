@@ -16,53 +16,6 @@
 // Ported from /mnt/c/stuff/mcgpu/shaders/mesh.comp.glsl. Adapted to greedy
 // pattern from 0fps greedy-meshing article (mikeryan / Roblox).
 
-const FACE_DIR : array<vec3<i32>, 6> = array<vec3<i32>, 6>(
-    vec3<i32>(1,0,0),  vec3<i32>(-1,0,0),
-    vec3<i32>(0,1,0),  vec3<i32>(0,-1,0),
-    vec3<i32>(0,0,1),  vec3<i32>(0,0,-1),
-);
-
-// FACE_CORNERS[f*4+c]: 4 corner offsets (CCW from outside) for face f.
-// Voxel at lp occupies [lp, lp+1]^3. Face-axis: +face→1, -face→0.
-// Winding: cross(c1-c0, c2-c0) points outward.
-const FACE_CORNERS : array<vec3<i32>, 24> = array<vec3<i32>, 24>(
-    vec3<i32>(1,0,0), vec3<i32>(1,1,0), vec3<i32>(1,1,1), vec3<i32>(1,0,1),
-    vec3<i32>(0,0,0), vec3<i32>(0,0,1), vec3<i32>(0,1,1), vec3<i32>(0,1,0),
-    vec3<i32>(0,1,0), vec3<i32>(0,1,1), vec3<i32>(1,1,1), vec3<i32>(1,1,0),
-    vec3<i32>(0,0,0), vec3<i32>(1,0,0), vec3<i32>(1,0,1), vec3<i32>(0,0,1),
-    vec3<i32>(0,0,1), vec3<i32>(1,0,1), vec3<i32>(1,1,1), vec3<i32>(0,1,1),
-    vec3<i32>(0,0,0), vec3<i32>(0,1,0), vec3<i32>(1,1,0), vec3<i32>(1,0,0),
-);
-
-// AO_OFFSETS[f*12 + c*3 + k]: 6 faces × 4 corners × 3 occluder offsets.
-// Same as old mesher — preserved for per-corner AO on merged quads.
-const AO_OFFSETS : array<vec3<i32>, 72> = array<vec3<i32>, 72>(
-    vec3<i32>(1,-1,-1), vec3<i32>(1,-1,0), vec3<i32>(1,0,-1),
-    vec3<i32>(1,0,-1),  vec3<i32>(1,1,-1), vec3<i32>(1,1,0),
-    vec3<i32>(1,0,1),   vec3<i32>(1,1,0),  vec3<i32>(1,1,1),
-    vec3<i32>(1,-1,0),  vec3<i32>(1,-1,1), vec3<i32>(1,0,1),
-    vec3<i32>(-1,-1,-1), vec3<i32>(-1,-1,0), vec3<i32>(-1,0,-1),
-    vec3<i32>(-1,-1,0), vec3<i32>(-1,-1,1), vec3<i32>(-1,0,1),
-    vec3<i32>(-1,0,1),  vec3<i32>(-1,1,0),  vec3<i32>(-1,1,1),
-    vec3<i32>(-1,0,-1), vec3<i32>(-1,1,-1), vec3<i32>(-1,1,0),
-    vec3<i32>(-1,1,-1), vec3<i32>(-1,1,0),  vec3<i32>(0,1,-1),
-    vec3<i32>(-1,1,0),  vec3<i32>(-1,1,1),  vec3<i32>(0,1,1),
-    vec3<i32>(0,1,1),   vec3<i32>(1,1,0),   vec3<i32>(1,1,1),
-    vec3<i32>(0,1,-1),  vec3<i32>(1,1,-1),  vec3<i32>(1,1,0),
-    vec3<i32>(-1,-1,-1), vec3<i32>(-1,-1,0), vec3<i32>(0,-1,-1),
-    vec3<i32>(0,-1,-1), vec3<i32>(1,-1,-1), vec3<i32>(1,-1,0),
-    vec3<i32>(0,-1,1),  vec3<i32>(1,-1,0),  vec3<i32>(1,-1,1),
-    vec3<i32>(-1,-1,0), vec3<i32>(-1,-1,1), vec3<i32>(0,-1,1),
-    vec3<i32>(-1,-1,1), vec3<i32>(-1,0,1),  vec3<i32>(0,-1,1),
-    vec3<i32>(0,-1,1),  vec3<i32>(1,-1,1), vec3<i32>(1,0,1),
-    vec3<i32>(0,1,1),   vec3<i32>(1,0,1),   vec3<i32>(1,1,1),
-    vec3<i32>(-1,0,1),  vec3<i32>(-1,1,1),  vec3<i32>(0,1,1),
-    vec3<i32>(-1,-1,-1), vec3<i32>(-1,0,-1), vec3<i32>(0,-1,-1),
-    vec3<i32>(-1,0,-1), vec3<i32>(-1,1,-1), vec3<i32>(0,1,-1),
-    vec3<i32>(0,1,-1),  vec3<i32>(1,0,-1),  vec3<i32>(1,1,-1),
-    vec3<i32>(0,-1,-1), vec3<i32>(1,-1,-1), vec3<i32>(1,0,-1),
-);
-
 // Per-face UV: 6 faces × 4 corners = 24 entries.
 const FACE_UV : array<vec2<f32>, 24> = array<vec2<f32>, 24>(
     // +X
@@ -157,15 +110,7 @@ fn sampleVoxelOrNeighbor(ci: ChunkInfo, lp: vec3<i32>, offset: vec3<i32>) -> u32
     return readVoxel(nc.slot, vec3<u32>(u32(cx), u32(cy), u32(cz)));
 }
 
-fn cornerAO(s1: u32, s2: u32, corner: u32) -> u32 {
-    let s1b = s1 != BLOCK_AIR;
-    let s2b = s2 != BLOCK_AIR;
-    let cb  = corner != BLOCK_AIR;
-    if (s1b && s2b) { return 0u; }
-    return 3u - (u32(s1b) + u32(s2b) + u32(cb));
-}
-
-fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, ao: u32, blockId: u32) -> ChunkVertex {
+fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, blockId: u32, chunkIdx: u32) -> ChunkVertex {
     var v: ChunkVertex;
     v.x = world_pos.x;
     v.y = world_pos.y;
@@ -179,14 +124,14 @@ fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, ao: u32, blockId: 
     v.packed_uv_face =
         (u32(uv.x * 256.0) & 0xFFFFu)
       | ((u32(uv.y * 256.0) & 0xFFFFu) << 16u);
-    // bug_hunt_50: face/ao/blockId moved out of packed_uv_face into `light`
-    // field's upper bits. Skylight uses low 4 bits only — 28 bits free.
-    // Layout: sky:4 | face:3 | ao:4 | blockId:8 | reserved:13.
+    // bug_hunt_53: ao removed from light field (now computed per-frag).
+    // Layout: sky:4 | face:3 | blockId:8 | reserved:17.
     v.light =
         (15u)                            // skylight 0..15 (full bright until sky pass)
       | ((face    & 0x7u)  << 4u)
-      | ((ao      & 0xFu)  << 7u)
-      | ((blockId & 0xFFu) << 11u);
+      | ((blockId & 0xFFu) << 7u);
+    // bug_hunt_53: chunkIdx lets frag look up owning chunk in voxelArenaRO.
+    v.chunkIdx = chunkIdx;
     return v;
 }
 
@@ -323,7 +268,6 @@ fn main(
                 cell_v = array<u32, 4>(v0, v0 + h - 1u, v0 + h - 1u, v0);
             }
 
-            let ao_base = (f * 4u) * 3u;
             var corners: array<ChunkVertex, 4>;
             for (var c: u32 = 0u; c < 4u; c = c + 1u) {
                 let cu = cell_u[c];
@@ -336,13 +280,8 @@ fn main(
                 // same as lp_corner. Old mesher added them directly. Greedy
                 // refactor mistakenly wrapped with projectOffset() → shuffled
                 // components → sampled wrong cubes → garbage AO. Drop projection.
-                let ao_off0 = AO_OFFSETS[ao_base + c * 3u + 0u];
-                let ao_off1 = AO_OFFSETS[ao_base + c * 3u + 1u];
-                let ao_off2 = AO_OFFSETS[ao_base + c * 3u + 2u];
-                let s1 = sampleVoxelOrNeighbor(ci, lp_corner, ao_off0);
-                let s2 = sampleVoxelOrNeighbor(ci, lp_corner, ao_off1);
-                let ccv = sampleVoxelOrNeighbor(ci, lp_corner, ao_off2);
-                let ao = cornerAO(s1, s2, ccv);
+                // bug_hunt_53: AO no longer baked per-vertex. Frag computes it
+                // per-pixel via voxelArenaRO + chunkIdx. Keep nothing here.
 
                 // World position: lp_corner + FACE_CORNERS offset, in world.
                 let corner_off = FACE_CORNERS[f * 4u + c];
@@ -362,7 +301,7 @@ fn main(
                     sv = f32(w);
                 }
                 let uv = vec2<f32>(base_uv.x * su, base_uv.y * sv);
-                corners[c] = packVertex(wpos, uv, f, ao, blockId);
+                corners[c] = packVertex(wpos, uv, f, blockId, chunkIdx);
             }
 
             // AtomicAdd 6 verts (2 tris).

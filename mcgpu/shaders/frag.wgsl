@@ -36,6 +36,56 @@ fn atlasUV(localUV: vec2<f32>, tileIndex: u32) -> vec2<f32> {
     return (tilePos + localUV) / vec2<f32>(ATLAS_DIM_F, ATLAS_DIM_F);
 }
 
+// bug_hunt_53: per-frag AO. Sample 3 occluder cubes per corner via voxelArenaRO
+// (looked up by chunkIdx), then bilinear interp along face tangent axes.
+// bug_hunt_53b: (1) bias floor(worldPos) by FACE_DIR*0.5 to fix float drift on
+// negative-direction faces (frag worldPos is exactly integer on face plane;
+// tiny perspective-correction drift flipped floor() to wrong cell → shimmer).
+// (2) use readVoxelNeighborRO so chunk-boundary frags don't return AIR.
+fn perFragAO(worldPos: vec3<f32>, face: u32, chunkIdx: u32) -> f32 {
+    let fd = FACE_DIR[face];
+    // Bias worldPos toward owning voxel by 0.5 along face axis before floor.
+    // +face: worldPos.coord on face plane = N+1 (face at +X side of voxel N);
+    //   bias +0.5 → floor gives N+1; subtract FACE_DIR (+1) → owning voxel N. ✓
+    // -face: worldPos.coord on face plane = N (face at -X side of voxel N);
+    //   bias -0.5 → floor gives N-1; subtract FACE_DIR (-1) → owning voxel N. ✓
+    // Float drift ±0.0001 absorbed by the 0.5 bias margin.
+    let biased = worldPos + vec3<f32>(fd) * 0.5;
+    let cellXYZ_world = vec3<i32>(floor(biased)) - fd;
+    let ci = chunkTableRO.chunks[chunkIdx];
+    let worldBase = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ) * i32(CHUNK_DIM);
+    let cellXYZ = cellXYZ_world - worldBase;  // chunk-local owning voxel pos
+
+    var ao: array<f32, 4>;
+    for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+        let base = face * 12u + c * 3u;
+        let s1 = readVoxelNeighborRO(chunkIdx, cellXYZ, AO_OFFSETS[base + 0u]);
+        let s2 = readVoxelNeighborRO(chunkIdx, cellXYZ, AO_OFFSETS[base + 1u]);
+        let cc = readVoxelNeighborRO(chunkIdx, cellXYZ, AO_OFFSETS[base + 2u]);
+        ao[c] = f32(cornerAO(s1, s2, cc));
+    }
+
+    // Bilinear along tangent axes. FACE_CORNERS[face*4+0..3] are CCW with
+    // c0=(low,low), c1=(high,low), c2=(high,high), c3=(low,high). Each corner
+    // offset increments by +1 along one tangent axis going c0→c1 and c0→c3.
+    // Per-face (u,v) = fract(worldPos) components:
+    //   0=+X(uy,vz) 1=-X(uz,vy) 2=+Y(uz,vx) 3=-Y(ux,vz) 4=+Z(ux,vy) 5=-Z(uy,vx)
+    let f = fract(worldPos);
+    var u: f32;
+    var v: f32;
+    if (face == 0u)      { u = f.y; v = f.z; }
+    else if (face == 1u) { u = f.z; v = f.y; }
+    else if (face == 2u) { u = f.z; v = f.x; }
+    else if (face == 3u) { u = f.x; v = f.z; }
+    else if (face == 4u) { u = f.x; v = f.y; }
+    else                  { u = f.y; v = f.x; }
+
+    let top = mix(ao[0], ao[1], u);
+    let bot = mix(ao[3], ao[2], u);
+    let bilerp = mix(top, bot, v);
+    return 0.4 + (bilerp / 3.0) * 0.6;
+}
+
 @fragment
 fn main(in: VsOut) -> @location(0) vec4<f32> {
     let tile = tileForFace(in.blockId, in.face);
@@ -52,8 +102,9 @@ fn main(in: VsOut) -> @location(0) vec4<f32> {
     else if (in.face == 3u)             { faceLight = 0.5; }
     else                                { faceLight = 0.8; }
 
-    // Baked AO: 0..3 -> 0.4..1.0
-    let aoFactor = 0.4 + (f32(in.ao) / 3.0) * 0.6;
+    // bug_hunt_53: per-fragment AO (was: in.ao baked per-vertex).
+    // 0..3 → 0.4..1.0 brightness. Cross-chunk neighbor samples fall back to AIR.
+    let aoFactor = perFragAO(in.worldPos, in.face, in.chunkIdx);
 
     let N = normalize(in.normal);
     let sunDiffuse = max(dot(N, normalize(frame.sunDir.xyz)), 0.0);

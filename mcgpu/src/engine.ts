@@ -5,9 +5,8 @@ import * as W from './world';
 import * as C from './camera';
 import * as CM from './chunk_manager';
 import * as G from './gpu';
-
-export const RENDER_RADIUS = 9;        // 2.13x baseline (was 6). cube=19·19·17=6137 ≤ pool 6553.
-export const RENDER_RADIUS_Y = 8;      // 1x baseline (kept). raised to fit pool exactly.
+export const RENDER_RADIUS = 9;        // bug_hunt_53: kept (cube 19·15·19=5415 ≤ pool 5461).
+export const RENDER_RADIUS_Y = 7;      // bug_hunt_53: 8→7 (ChunkVertex 24B shrunk pool 6553→5461).
 export const TECTONIC_BASE_SURFACE_WORLD = 0;
 export const TECTONIC_SURFACE_HEADROOM = 100;
 export const GEN_FLAGS_DEFAULT =

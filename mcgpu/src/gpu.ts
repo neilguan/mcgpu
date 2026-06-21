@@ -193,13 +193,17 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     // in the same synchronization scope". If bgActive (which binds vertexSSBO at
     // binding 2 read_write) were also used in render pass alongside binding 12
     // read_only mirror of vertexSSBO, validation fails. Render pass only needs
-    // atlasSampler(4), blockTableSsbo(5), atlasTexture(11), vertexSSBOView(12).
+    // Render pass only: atlasSampler(4), blockTableSsbo(5), atlasTexture(11),
+    // vertexSSBOView(12). bug_hunt_53: voxelArenaRO(13)+chunkTableRO(14) for
+    // per-frag AO (FRAGMENT stage reads voxel data).
     const bgLayout0Render = device.createBindGroupLayout({
         entries: [
             { binding: 4,  visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
             { binding: 5,  visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
             { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
             { binding: 12, visibility: GPUShaderStage.VERTEX,   buffer: { type: 'read-only-storage' } },
+            { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+            { binding: 14, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
         ],
     });
 
@@ -224,6 +228,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     const bindGroup0 = makeBindGroup0(jobListActive);  // default; engine picks per-pass
 
     // Render pass bind group — no binding 2 (read_write) to avoid sync-scope conflict.
+    // bug_hunt_53: bindings 13/14 = voxelArena + chunkTable, read-only for FRAGMENT.
     const bgRender = device.createBindGroup({
         layout: bgLayout0Render,
         entries: [
@@ -231,6 +236,8 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
             { binding: 5,  resource: { buffer: blockTableSsbo } },
             { binding: 11, resource: atlasTexture.createView() },
             { binding: 12, resource: { buffer: vertexSSBO } },
+            { binding: 13, resource: { buffer: voxelArena } },
+            { binding: 14, resource: { buffer: chunkTable } },
         ],
     });
 

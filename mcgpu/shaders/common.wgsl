@@ -94,12 +94,18 @@ struct ChunkTable {
 
 @group(0) @binding(1) var<storage, read_write> chunkTable: ChunkTable;
 
+// bug_hunt_53: read-only mirrors for FRAGMENT stage (writes go via binding 0/1
+// in compute; frag only reads). Avoids WGSL sync-scope conflict with read_write.
+@group(0) @binding(13) var<storage, read> voxelArenaRO: array<u32>;
+@group(0) @binding(14) var<storage, read> chunkTableRO: ChunkTable;
+
 struct ChunkVertex {
     x: i32,
     y: i32,
     z: i32,
-    packed_uv_face: u32,  // u:8 | v:8 | face:3 | ao:4 | block_id:8
-    light: u32,           // low 4 bits = skylight level 0..15
+    packed_uv_face: u32,  // bug_hunt_50: u16 UV u + u16 UV v
+    light: u32,           // bug_hunt_53: sky:4 | face:3 | blockId:8 (ao moved to frag)
+    chunkIdx: u32,        // bug_hunt_53: owning chunk handle for frag-stage voxelArena lookup
 };
 
 @group(0) @binding(2) var<storage, read_write> vertexSSBO: array<ChunkVertex>;
@@ -222,15 +228,16 @@ fn voxelIndex(p: vec3<u32>) -> u32 {
 
 // VsOut: shared vertex-stage output / fragment-stage input struct.
 // Declared in common.wgsl so vert.wgsl + frag.wgsl both see the same type.
+// bug_hunt_53: +chunkIdx (flat) for per-frag AO. ao removed (computed in frag).
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) @interpolate(flat) face: u32,
     @location(1) @interpolate(flat) blockId: u32,
-    @location(2) @interpolate(flat) ao: u32,
-    @location(3) uv: vec2<f32>,
-    @location(4) worldPos: vec3<f32>,
-    @location(5) normal: vec3<f32>,
-    @location(6) @interpolate(flat) light: u32,
+    @location(2) uv: vec2<f32>,
+    @location(3) worldPos: vec3<f32>,
+    @location(4) normal: vec3<f32>,
+    @location(5) @interpolate(flat) light: u32,
+    @location(6) @interpolate(flat) chunkIdx: u32,
 };
 
 // Read/write 1 voxel (8-bit, low byte of u32 slot). bug_hunt_10: was packed
@@ -243,6 +250,120 @@ fn readVoxel(slot: u32, p: vec3<u32>) -> u32 {
 fn writeVoxel(slot: u32, p: vec3<u32>, val: u32) {
     let idx = slot * CHUNK_VOL + voxelIndex(p);
     voxelArena[idx] = val & 0xFFu;
+}
+
+// bug_hunt_53: read-only voxel read for FRAGMENT stage. Computes absolute
+// voxel index from world pos via chunkTableRO lookup. Returns AIR if chunk
+// not generated or world Y outside chunk-local range.
+// ponytail: only handles in-chunk sampling; cross-chunk neighbor AO falls
+// back to AIR (acceptable: chunk-boundary AO is slightly off, vanilla-style).
+fn readVoxelRO(chunkIdx: u32, lp: vec3<i32>) -> u32 {
+    if (chunkIdx >= MAX_CHUNKS) { return BLOCK_AIR; }
+    let ci = chunkTableRO.chunks[chunkIdx];
+    if (lp.x < 0 || lp.x >= i32(CHUNK_DIM)) { return BLOCK_AIR; }
+    if (lp.y < 0 || lp.y >= i32(CHUNK_DIM)) { return BLOCK_AIR; }
+    if (lp.z < 0 || lp.z >= i32(CHUNK_DIM)) { return BLOCK_AIR; }
+    let idx = ci.slot * CHUNK_VOL + voxelIndex(vec3<u32>(lp));
+    return voxelArenaRO[idx] & 0xFFu;
+}
+
+// bug_hunt_53: neighbor-aware frag-stage voxel sampler. Ports mesh.wgsl's
+// sampleVoxelOrNeighbor logic to RO bindings. Single OOB axis walks one
+// neighbor chunk; multi-axis OOB returns AIR (rare, only at chunk corners).
+// Without this, every chunk boundary showed a 1-block ring of AIR-AO.
+fn readVoxelNeighborRO(chunkIdx: u32, lp: vec3<i32>, offset: vec3<i32>) -> u32 {
+    if (chunkIdx >= MAX_CHUNKS) { return BLOCK_AIR; }
+    let ci = chunkTableRO.chunks[chunkIdx];
+    let q = lp + offset;
+    let x_oob = q.x < 0 || q.x >= i32(CHUNK_DIM);
+    let y_oob = q.y < 0 || q.y >= i32(CHUNK_DIM);
+    let z_oob = q.z < 0 || q.z >= i32(CHUNK_DIM);
+    var n_oob: i32 = 0;
+    if (x_oob) { n_oob = n_oob + 1; }
+    if (y_oob) { n_oob = n_oob + 1; }
+    if (z_oob) { n_oob = n_oob + 1; }
+
+    if (n_oob == 0) {
+        let idx = ci.slot * CHUNK_VOL + voxelIndex(vec3<u32>(q));
+        return voxelArenaRO[idx] & 0xFFu;
+    }
+    if (n_oob > 1) { return BLOCK_AIR; }
+
+    var neighborHandle: u32 = 0xFFFFFFFFu;
+    var local = q;
+    if (x_oob) {
+        if (q.x >= i32(CHUNK_DIM)) { neighborHandle = ci.neighbors_posX; local.x = 0; }
+        else                        { neighborHandle = ci.neighbors_negX; local.x = i32(CHUNK_DIM) - 1; }
+    } else if (y_oob) {
+        if (q.y >= i32(CHUNK_DIM)) { neighborHandle = ci.neighbors_posY; local.y = 0; }
+        else                        { neighborHandle = ci.neighbors_negY; local.y = i32(CHUNK_DIM) - 1; }
+    } else {
+        if (q.z >= i32(CHUNK_DIM)) { neighborHandle = ci.neighbors_posZ; local.z = 0; }
+        else                        { neighborHandle = ci.neighbors_negZ; local.z = i32(CHUNK_DIM) - 1; }
+    }
+    if (neighborHandle == 0xFFFFFFFFu) { return BLOCK_AIR; }
+    let nc = chunkTableRO.chunks[neighborHandle];
+    if (nc.state < CS_GENERATED) { return BLOCK_AIR; }
+    let idx = nc.slot * CHUNK_VOL + voxelIndex(vec3<u32>(local));
+    return voxelArenaRO[idx] & 0xFFu;
+}
+
+// bug_hunt_53: AO tables moved here from mesh.wgsl so frag.wgsl can compute
+// per-frag AO without re-declaring.
+// FACE_DIR[6]: face axis-direction (0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z).
+const FACE_DIR : array<vec3<i32>, 6> = array<vec3<i32>, 6>(
+    vec3<i32>(1,0,0),  vec3<i32>(-1,0,0),
+    vec3<i32>(0,1,0),  vec3<i32>(0,-1,0),
+    vec3<i32>(0,0,1),  vec3<i32>(0,0,-1),
+);
+
+// FACE_CORNERS[f*4+c]: 4 corner offsets (CCW from outside) for face f.
+// Voxel at lp occupies [lp, lp+1]^3. Face-axis: +face→1, -face→0.
+const FACE_CORNERS : array<vec3<i32>, 24> = array<vec3<i32>, 24>(
+    vec3<i32>(1,0,0), vec3<i32>(1,1,0), vec3<i32>(1,1,1), vec3<i32>(1,0,1),
+    vec3<i32>(0,0,0), vec3<i32>(0,0,1), vec3<i32>(0,1,1), vec3<i32>(0,1,0),
+    vec3<i32>(0,1,0), vec3<i32>(0,1,1), vec3<i32>(1,1,1), vec3<i32>(1,1,0),
+    vec3<i32>(0,0,0), vec3<i32>(1,0,0), vec3<i32>(1,0,1), vec3<i32>(0,0,1),
+    vec3<i32>(0,0,1), vec3<i32>(1,0,1), vec3<i32>(1,1,1), vec3<i32>(0,1,1),
+    vec3<i32>(0,0,0), vec3<i32>(0,1,0), vec3<i32>(1,1,0), vec3<i32>(1,0,0),
+);
+
+// AO_OFFSETS[f*12 + c*3 + k]: 6 faces × 4 corners × 3 occluder offsets.
+const AO_OFFSETS : array<vec3<i32>, 72> = array<vec3<i32>, 72>(
+    vec3<i32>(1,-1,-1), vec3<i32>(1,-1,0), vec3<i32>(1,0,-1),
+    vec3<i32>(1,0,-1),  vec3<i32>(1,1,-1), vec3<i32>(1,1,0),
+    vec3<i32>(1,0,1),   vec3<i32>(1,1,0),  vec3<i32>(1,1,1),
+    vec3<i32>(1,-1,0),  vec3<i32>(1,-1,1), vec3<i32>(1,0,1),
+    vec3<i32>(-1,-1,-1), vec3<i32>(-1,-1,0), vec3<i32>(-1,0,-1),
+    vec3<i32>(-1,-1,0), vec3<i32>(-1,-1,1), vec3<i32>(-1,0,1),
+    vec3<i32>(-1,0,1),  vec3<i32>(-1,1,0),  vec3<i32>(-1,1,1),
+    vec3<i32>(-1,0,-1), vec3<i32>(-1,1,-1), vec3<i32>(-1,1,0),
+    vec3<i32>(-1,1,-1), vec3<i32>(-1,1,0),  vec3<i32>(0,1,-1),
+    vec3<i32>(-1,1,0),  vec3<i32>(-1,1,1),  vec3<i32>(0,1,1),
+    vec3<i32>(0,1,1),   vec3<i32>(1,1,0),   vec3<i32>(1,1,1),
+    vec3<i32>(0,1,-1),  vec3<i32>(1,1,-1),  vec3<i32>(1,1,0),
+    vec3<i32>(-1,-1,-1), vec3<i32>(-1,-1,0), vec3<i32>(0,-1,-1),
+    vec3<i32>(0,-1,-1),  vec3<i32>(1,-1,-1), vec3<i32>(1,-1,0),
+    vec3<i32>(0,-1,1),   vec3<i32>(1,-1,0),  vec3<i32>(1,-1,1),
+    vec3<i32>(-1,-1,0),  vec3<i32>(-1,-1,1), vec3<i32>(0,-1,1),
+    vec3<i32>(-1,-1,1), vec3<i32>(-1,0,1),  vec3<i32>(0,-1,1),
+    vec3<i32>(0,-1,1),  vec3<i32>(1,-1,1), vec3<i32>(1,0,1),
+    vec3<i32>(0,1,1),   vec3<i32>(1,0,1),   vec3<i32>(1,1,1),
+    vec3<i32>(-1,0,1),  vec3<i32>(-1,1,1),  vec3<i32>(0,1,1),
+    vec3<i32>(-1,-1,-1), vec3<i32>(-1,0,-1), vec3<i32>(0,-1,-1),
+    vec3<i32>(-1,0,-1), vec3<i32>(-1,1,-1), vec3<i32>(0,1,-1),
+    vec3<i32>(0,1,-1),  vec3<i32>(1,0,-1),  vec3<i32>(1,1,-1),
+    vec3<i32>(0,-1,-1), vec3<i32>(1,-1,-1), vec3<i32>(1,0,-1),
+);
+
+// cornerAO: 0 (fully occluded) .. 3 (no occlusion). s1/s2/corner are the 3
+// occluder cubes adjacent to the face corner vertex.
+fn cornerAO(s1: u32, s2: u32, corner: u32) -> u32 {
+    let s1b = s1 != BLOCK_AIR;
+    let s2b = s2 != BLOCK_AIR;
+    let cb  = corner != BLOCK_AIR;
+    if (s1b && s2b) { return 0u; }
+    return 3u - (u32(s1b) + u32(s2b) + u32(cb));
 }
 
 // FACE_NORMALS[6]: face enum (0=+X,1=-X,2=+Y,3=-Y,4=+Z,5=-Z) -> normal.

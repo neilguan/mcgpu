@@ -12,12 +12,11 @@ describe('engine constants', () => {
         expect(GEN_FLAGS_DEFAULT & W.GEN_FLAG_WORM_CAVES).not.toBe(0);
     });
 
-    it('RENDER_RADIUS = 9, RENDER_RADIUS_Y = 8 (saturates 2GiB vertex-SSBO cap)', () => {
-        // bug_hunt_17: r=6 dy=17 was original. Bumped MAX_CHUNKS 8192→16384 +
-        // MAX_ACTIVE_CHUNKS 2873→6553 (saturates adapter's 2GiB cap, was
-        // thought 1GiB). Cube r=9 ry=8 = 19·19·17 = 6137 ≤ 6553 pool.
+    it('RENDER_RADIUS = 9, RENDER_RADIUS_Y = 7 (fits 2GiB after bug_hunt_53)', () => {
+        // bug_hunt_53: ChunkVertex 20→24B shrank pool 6553→5461. ry=8→7 keeps
+        // cube (19·15·19=5415) ≤ 5461. Was 8 prior to per-frag AO addition.
         expect(RENDER_RADIUS).toBe(9);
-        expect(RENDER_RADIUS_Y).toBe(8);
+        expect(RENDER_RADIUS_Y).toBe(7);
     });
 
     it('MAX_ACTIVE_CHUNKS exactly fits render cube (no hysteresis margin)', () => {
@@ -36,8 +35,8 @@ describe('engine constants', () => {
 
     it('MAX_ACTIVE_CHUNKS fits adapter 2GiB vertex-SSBO cap', () => {
         // adapter maxBufferSize reported = 2GiB = 2147483648 bytes.
-        // bytesPerChunk = vpc · CHUNK_VERTEX_BYTES = 16384·20 = 327680.
-        // cap = floor(2GiB / bytesPerChunk) = 6553.
+        // bytesPerChunk = vpc · CHUNK_VERTEX_BYTES = 16384·24 = 393216 (bug_hunt_53: was 20, now 24).
+        // cap = floor(2GiB / bytesPerChunk).
         const ADAPTER_CAP_BYTES = 2147483648;
         const bytesPerChunk = W.MAX_VERTS_PER_CHUNK * W.CHUNK_VERTEX_BYTES;
         const cap = Math.floor(ADAPTER_CAP_BYTES / bytesPerChunk);
