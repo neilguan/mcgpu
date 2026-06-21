@@ -23,7 +23,10 @@ async function main() {
     try {
         gpu = await G.initGpu(canvas);
     } catch (e) {
-        status.textContent = `GPU init failed: ${e}`;
+        // ponytail: loader overlay (z-index 100) hides #status, so surface
+        // the error on the loader itself. User can see it without devtools.
+        loaderFill.style.background = '#e55';
+        loaderStatus.textContent = `GPU init failed: ${e instanceof Error ? e.message : String(e)}`;
         console.error(e);
         return;
     }
@@ -132,6 +135,10 @@ async function main() {
     });
 
     function translateInput(): C.InputState {
+        // Vanilla MC creative-fly mapping: Space=up, Shift=down. Sprint moved
+        // to Ctrl (vanilla walk-sprint). bug_hunt_14 caveat: Ctrl+W guard is
+        // theater in Chrome --app (OS closes window regardless); accept risk
+        // until native window ships.
         return {
             fwd:    keysDown.has('KeyW'),
             back:   keysDown.has('KeyS'),
@@ -195,8 +202,18 @@ async function main() {
             const meshed = engine.countState(W.CS_MESHED) + engine.countState(W.CS_DIRTY);
             const pct = target > 0 ? Math.min(100, Math.floor((meshed / target) * 100)) : 0;
             loaderFill.style.width = pct + '%';
-            loaderStatus.textContent =
-                `${meshed}/${target} chunks meshed · ${pct}%`;
+            // ponytail: at 100%, surface mirror warmup progress so stuck
+            // spawn isn't a black box. cyan=mirroring, green=ready-to-spawn.
+            if (pct >= 100) {
+                const n = engine.cpuVoxels.size;
+                const inflight = engine.pendingReadback !== null;
+                loaderFill.style.background = '#6cc';
+                loaderStatus.textContent =
+                    `${meshed}/${target} chunks · mirror ${n}${inflight ? ' (1 in-flight)' : ''}`;
+            } else {
+                loaderStatus.textContent =
+                    `${meshed}/${target} chunks meshed · ${pct}%`;
+            }
 
             // Only attempt spawn once all nearby chunks have meshed.
             if (meshed >= target) {
