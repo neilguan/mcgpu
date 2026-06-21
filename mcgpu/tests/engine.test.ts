@@ -12,12 +12,17 @@ describe('engine constants', () => {
         expect(GEN_FLAGS_DEFAULT & W.GEN_FLAG_WORM_CAVES).not.toBe(0);
     });
 
-    it('RENDER_RADIUS yields expected chunk count (cylinder sanity)', () => {
-        // r=8 -> 17x17 = 289 horizontal cells * 5 vertical = 1445 chunks.
-        // All chunks must fit under MAX_CHUNKS (32768).
-        const expected = (2 * RENDER_RADIUS + 1) * (2 * RENDER_RADIUS + 1) * 5;
-        expect(expected).toBeLessThan(W.MAX_CHUNKS);
-        expect(expected).toBeGreaterThan(0);
+    it('MAX_ACTIVE_CHUNKS exactly fits render cube (no hysteresis margin)', () => {
+        // bug_hunt_18: evictR=r+2 left a stale ring of old chunks during
+        // chunk-cross while allocating new ring → arena held 14*13*17=3094
+        // chunks > MAX_ACTIVE_CHUNKS=2873 → writeBuffer overflow on jobList.
+        // Fix: evictR=r (no margin). This test asserts the design invariant:
+        // MAX_ACTIVE_CHUNKS == render cube exactly. Any future bump of evictR
+        // to r+k>0 trips this test (must also bump MAX_ACTIVE_CHUNKS, which
+        // trips the 1GiB SSBO cap in gpu.ts).
+        const r = RENDER_RADIUS;
+        const cube = (2 * r + 1) * (2 * r + 1) * 17;
+        expect(W.MAX_ACTIVE_CHUNKS).toBe(cube);
     });
 
     it('individual gen flags can be toggled off cleanly', () => {

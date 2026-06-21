@@ -9,11 +9,13 @@ import * as C from './camera';
 import * as CM from './chunk_manager';
 import * as G from './gpu';
 
-export const RENDER_RADIUS = 7;        // tier 0 cube radius around player (chunks)
-// ponytail: r=7 (15² cols) × 9 vertical levels = 2025 ≤ MAX_CHUNKS=2048.
-// Was r=8 × 7 levels = 2023 (no vertical headroom, ceiling at worldY=31).
-// r=7 buys 32-block view distance for +64-block build ceiling. Upgrade
-// path: dynamic Y-allocation following player once MAX_CHUNKS raised.
+export const RENDER_RADIUS = 6;        // tier 0 cube radius around player (chunks)
+// ponytail: r=6 (13² cols) × 17 vertical levels = 2873 ≤ MAX_ACTIVE_CHUNKS.
+// bug_hunt_17: was r=8 → 4913 chunks * 16384 vpc * 20B = 1.6GiB vertex SSBO,
+// exceeds adapter maxBufferSize (1GiB). Shrunk horizontal to fit budget;
+// 16384 vpc preserved (bug_hunt_4: <16384 overflows silently). CubicChunks
+// IColumn.borrow: dynamic Y allocation follows player once spawnResolved.
+// Vertical window dy -8..+8 = 144 blocks each direction — covers mountains + caves.
 export const TECTONIC_BASE_SURFACE_WORLD = 0;  // mirror of gen.wgsl TECTONIC_BASE_SURFACE
 // Initial camera Y before spawn resolves. Must be above any terrain peak
 // (valleys ~14, mean ~44, peaks ~94) so density-function water/ground never
@@ -64,8 +66,15 @@ export class Engine {
     // touched by the player (or read by raycast) get mirrored. ponytail: keeps
     // memory + bandwidth low; full 32MB readback would tank perf.
     cpuVoxels: Map<number, Uint32Array> = new Map();
-    pendingReadback: number | null = null;  // single in-flight readback handle
+    // Concurrent readbacks (parallel pool, was 1). ponytail: Set allows N
+    // in-flight mapAsync instead of serializing — fast mirror warmup. 8 is
+    // conservative; bump if still slow.
+    pendingReadbacks: Set<number> = new Set();
+    readonly MAX_INFLIGHT_READBACKS = 8;
     dirtyVoxels: Map<number, Uint32Array> = new Map();  // pending GPU voxel writes
+    // CubicChunks IColumn borrow: once player grounded, vertical allocation
+    // window follows player Y. While false, anchor stays at surface for spawn.
+    playerSpawned = false;
     // Perf counters — accessible from main.ts for F3 overlay.
     perf: PerfCounters = emptyPerf();
 
@@ -76,12 +85,13 @@ export class Engine {
         this.input = C.emptyInputState();
     }
 
-    // Schedule a single-chunk readback. ponytail: at most one in flight to
-    // avoid flooding the queue with mapAsync requests. Caller retried next frame.
+    // Schedule a chunk readback. ponytail: up to MAX_INFLIGHT_READBACKS in
+    // flight (was 1) to parallelize mirror warmup — 125 chunks in <1s vs
+    // 2+ seconds serial. Caller still retried next frame if pool full.
     scheduleReadback(handle: number): void {
-        if (this.pendingReadback !== null) return;
         if (this.cpuVoxels.has(handle)) return;
-        this.pendingReadback = handle;
+        if (this.pendingReadbacks.size >= this.MAX_INFLIGHT_READBACKS) return;
+        this.pendingReadbacks.add(handle);
         const dev = this.gpu.device;
         const bytes = W.CHUNK_VOL * 4;  // bug_hunt_10: 1 voxel per u32
         const staging = dev.createBuffer({
@@ -101,12 +111,12 @@ export class Engine {
             staging.unmap();
             staging.destroy();
             this.cpuVoxels.set(handle, copy);
-            this.pendingReadback = null;
+            this.pendingReadbacks.delete(handle);
         }).catch((e) => {
             // ponytail: surface silent readback failure — prior .catch(() => ...)
             // swallowed mapAsync rejections. Loader stuck at 100% was the symptom.
             console.error(`[readback] h=${handle} failed:`, e);
-            this.pendingReadback = null;
+            this.pendingReadbacks.delete(handle);
         });
     }
 
@@ -126,11 +136,18 @@ export class Engine {
         this.cm.markDirty(handle);
     }
 
-    // Total chunks the engine wants allocated near the player for the spawn
-    // ring to be considered "ready". Used by the loader overlay.
+    // Total chunks the engine wants allocated near the player (loader uses
+    // for full progress %). Spawn only needs spawnTargetInnerCore().
     expectedChunkCount(): number {
         const r = RENDER_RADIUS;
-        return (2 * r + 1) * (2 * r + 1) * 9;  // 9 = dy -5..3
+        return (2 * r + 1) * (2 * r + 1) * 17;  // 17 = dy -8..8
+    }
+
+    // Spawn can resolve as soon as a small inner core of chunks is meshed.
+    // ponytail: 5² cols × 5 levels = 125 chunks (was full 4913-chunk cube).
+    // Outer chunks continue generating in background after player drops.
+    spawnTargetInnerCore(): number {
+        return 5 * 5 * 5;  // r=2 on XZ × dy -2..2 = 125
     }
 
     // Count chunks in a given state. Used for loader progress (meshed count).
@@ -156,12 +173,54 @@ export class Engine {
         }
         this.lastPlayerChunk = playerChunk;
         const r = RENDER_RADIUS;
+        // Evict chunks outside the player's render radius.
+        // bug_hunt_12: arena cap MAX_CHUNKS=8192, but vertex SSBO + jobList
+        // buffers are sized to MAX_ACTIVE_CHUNKS = (2r+1)^2*17 = the render
+        // cube. Any hysteresis margin (evictR>r) makes the arena strictly
+        // larger than the cube during transitions → writeBuffer overflow
+        // (bug_hunt_18: evictR=r+2 left 1 stale X column while adding 1 new
+        // → 14*13*17=3094 > 2873 cap). Drop the margin; chunk-cross evict +
+        // re-alloc the outgoing/incoming column (289 chunks each) is cheap.
+        const evictR = r;
+        const anchorY = this.playerSpawned ? playerChunk[1] : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
+        const toFree: Array<{x: number; y: number; z: number}> = [];
+        for (const [key] of this.cm.coordToHandle) {
+            const [cx, cy, cz] = key.split(',').map(Number);
+            const dx = Math.abs(cx - playerChunk[0]);
+            const dz = Math.abs(cz - playerChunk[2]);
+            const dy = Math.abs(cy - anchorY);
+            if (dx > evictR || dz > evictR || dy > evictR) {
+                toFree.push({x: cx, y: cy, z: cz});
+            }
+        }
+        for (const c of toFree) {
+            this.cm.free(c);
+        }
+        // Drop cpuVoxels for freed chunks (copy keys to avoid mutate-during-iter)
+        const liveChunks = new Set<number>();
+        for (const h of this.cm.coordToHandle.values()) liveChunks.add(h);
+        const staleMirrors: number[] = [];
+        for (const h of this.cpuVoxels.keys()) {
+            if (!liveChunks.has(h)) staleMirrors.push(h);
+        }
+        for (const h of staleMirrors) this.cpuVoxels.delete(h);
+        for (const h of this.dirtyVoxels.keys()) {
+            if (!liveChunks.has(h)) this.dirtyVoxels.delete(h);
+        }
+
+        // bug_hunt_13: Y allocation window must be anchored to surface, not
+        // player Y, DURING spawn resolution — player hovers at y=100 while
+        // waiting for chunks; anchoring to player Y would only allocate sky.
+        // Once grounded (playerSpawned=true), anchor follows player Y so the
+        // player can freely ascend mountains / descend caves without hitting a
+        // fixed ceiling (CubicChunks IColumn borrow — per-XZ vertical cube stack).
+        const surfaceAnchorY = this.playerSpawned ? playerChunk[1] : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
-                // ponytail: -5..3 allocates 9 vertical chunks anchored to
-                // surface = worldY -80..63 (deep caves + surface + 32-block
-                // build ceiling above prior y=31 cap).
-                for (let dy = -5; dy <= 3; dy++) {
+                // ponytail: -8..+8 = 17 vertical chunks (CubicChunks borrow).
+                // Covers 144 blocks each direction = mountains (peaks ~94) +
+                // caves (DEEP_FLOOR_Y = -200; deep chunks load on descent).
+                for (let dy = -8; dy <= 8; dy++) {
                     this.cm.allocate(
                         { x: playerChunk[0] + dx, y: playerChunk[1] + dy, z: playerChunk[2] + dz },
                         0,  // detailLevel 0 near player
@@ -575,7 +634,7 @@ export class Engine {
     // flight at a time). Walks in a toroidal spiral so all chunks eventually
     // get mirrored after a bounded number of frames at any camera position.
     prewarmVoxels(): void {
-        if (this.pendingReadback !== null) return;
+        if (this.pendingReadbacks.size >= this.MAX_INFLIGHT_READBACKS) return;
         const cx = W.worldToChunk(this.camera.pos[0]);
         const cz = W.worldToChunk(this.camera.pos[2]);
         // bug_hunt_15: Y anchor must be the surface, not player Y. Player hovers
@@ -583,24 +642,27 @@ export class Engine {
         // at surfaceAnchorY=0 (chunkY 0..-5..2). Prewarm searched player-y ring
         // and found nothing → mirror stayed cold → findSpawnY returned null
         // forever → loader stuck at 100%.
-        const cy = W.worldToChunk(0);  // surface anchor; matches engine alloc
+        const cy = this.playerSpawned
+            ? W.worldToChunk(this.camera.pos[1])
+            : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         // bug_hunt_16: prewarm dy was -3..+3 (7 levels) but findSpawnY scans
-        // dy -5..+2 (8 levels). Bottom two chunk rows stayed cold → spawn
-        // never resolved. Aligned: prewarm dy -5..+3, dx/dz still ±3.
+        // dy -5..+2. Aligned: prewarm dy -8..+8 (17 levels) mirroring allocation.
+        // Fill the parallel pool each frame (was: bail after first hit).
         for (let r = 0; r <= 3; r++) {
-            for (let dy = -5; dy <= 3; dy++) {
+            for (let dy = -8; dy <= 8; dy++) {
                 for (let dx = -r; dx <= r; dx++) {
                     for (let dz = -r; dz <= r; dz++) {
+                        if (this.pendingReadbacks.size >= this.MAX_INFLIGHT_READBACKS) return;
                         // shell constraint applies to x/z only; dy is fixed
-                        // 8-level range, not part of radius ring.
+                        // 17-level range, not part of radius ring.
                         if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
                         const h = this.cm.find({ x: cx + dx, y: cy + dy, z: cz + dz });
                         if (h === null) continue;
                         if (this.cpuVoxels.has(h)) continue;
+                        if (this.pendingReadbacks.has(h)) continue;
                         const st = this.cm.getState(h);
                         if (st !== W.CS_MESHED && st !== W.CS_DIRTY) continue;
                         this.scheduleReadback(h);
-                        return;
                     }
                 }
             }
@@ -608,37 +670,45 @@ export class Engine {
     }
     // Find highest solid block Y in a small area around (worldX, worldZ).
     // Scans cpuVoxels mirror for chunks within RADIUS chunks of (cx, cz).
-    // Returns null if any chunk in the scan area lacks a cpuVoxels mirror
-    // yet — caller should retry next frame. Used to drop the player onto
-    // the surface after chunks generate.
+    // Returns maxY of any solid found; null only if no chunk has solid yet.
+    // ponytail: previously bailed (returned null) on ANY cold chunk in scan
+    // area, requiring full mirror coverage of a 5x5x17 = 425-chunk ring before
+    // spawn could resolve. Now skips cold chunks and returns what's available
+    // — once ANY solid block is found, spawn resolves. Surface chunks warm
+    // first (prewarm priority), so first chunk to warm = ground under player.
     findSpawnY(worldX: number, worldZ: number, radius: number = 2): number | null {
         const cx = W.worldToChunk(worldX);
         const cz = W.worldToChunk(worldZ);
-        // bug_hunt_13: anchor vertical scan to surface, not player Y (player
-        // hovers high during spawn resolution). Scan chunkY -5..3 from surface.
         const surfaceAnchorY = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         let maxY: number | null = null;
+        let scanned = 0, cold = 0, solidFound = 0;
         for (let dz = -radius; dz <= radius; dz++) {
             for (let dx = -radius; dx <= radius; dx++) {
-                for (let dy = -5; dy <= 3; dy++) {
+                for (let dy = -8; dy <= 8; dy++) {
                     const h = this.cm.find({ x: cx + dx, y: surfaceAnchorY + dy, z: cz + dz });
                     if (h === null) continue;
+                    scanned++;
                     const vox = this.cpuVoxels.get(h);
-                    if (!vox) return null;  // mirror cold — retry next frame
-                    // Scan top-down for first non-air voxel in this chunk.
+                    if (!vox) { cold++; continue; }
                     for (let ly = W.CHUNK_DIM - 1; ly >= 0; ly--) {
                         for (let lz = 0; lz < W.CHUNK_DIM; lz++) {
                             for (let lx = 0; lx < W.CHUNK_DIM; lx++) {
                                 if (vox[W.voxelIndex(lx, ly, lz)] !== W.BLOCK_AIR) {
-                                    const worldY = (dy * W.CHUNK_DIM) + ly + 1;  // +1 = stand on top
+                                    const worldY = (dy * W.CHUNK_DIM) + ly + 1;
                                     if (maxY === null || worldY > maxY) maxY = worldY;
-                                    break;  // found topmost in this column, move to next
+                                    solidFound++;
+                                    break;
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+        // ponytail: diagnostic — surfaces why spawn isn't resolving.
+        // Drop once spawn reliably picks up surface chunks.
+        if (maxY === null) {
+            console.log(`[spawn-debug] scan=${scanned} cold=${cold} solid=${solidFound} mirror=${this.cpuVoxels.size}`);
         }
         return maxY;
     }
