@@ -127,7 +127,14 @@ export class Engine {
         const r = RENDER_RADIUS;
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
-                for (let dy = -2; dy <= 2; dy++) {  // ponytail: only 5 vertical chunks near player; upgrade to full column once perf validated
+                // ponytail: shift dy window down 1 chunk so chunks BELOW the
+                // surface get allocated (was -2..2 which only covered surface
+                // + air above). With surface mean ~44 and player at chunkY=4,
+                // -3..1 covers chunkY 1..5 = worldY 16..95.
+                // bug_hunt_11: previously only chunkY=2 (surface) was solid,
+                // chunkY=1 (deep stone) was unallocated → side-view showed a
+                // 5-block strip of grass+dirt+1stone then void beneath.
+                for (let dy = -3; dy <= 1; dy++) {
                     this.cm.allocate(
                         { x: playerChunk[0] + dx, y: playerChunk[1] + dy, z: playerChunk[2] + dz },
                         0,  // detailLevel 0 near player

@@ -53,7 +53,7 @@ fn biome_plains(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
     // go-crazy feature #3 (partial): cave threshold (ridged 3D noise > 0.80).
     // Worm tunnels added in gen.wgsl after primary block-set.
     let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-    if (caveNoise > 0.80 && depthBelowSurface > 4) {
+    if (caveNoise > 0.80 && depthBelowSurface > 16) {
         blockId = BLOCK_AIR;
         if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }  // lava
     }
@@ -87,7 +87,7 @@ fn biome_forest(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
     }
 
     let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-    if (caveNoise > 0.80 && depthBelowSurface > 4) {
+    if (caveNoise > 0.80 && depthBelowSurface > 16) {
         blockId = BLOCK_AIR;
         if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }
     }
@@ -113,7 +113,7 @@ fn biome_desert(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
     }
 
     let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.022, 3);
-    if (caveNoise > 0.86 && depthBelowSurface > 4) {
+    if (caveNoise > 0.86 && depthBelowSurface > 16) {
         blockId = BLOCK_AIR;
     }
 
@@ -146,7 +146,7 @@ fn biome_mountains(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
     }
 
     let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-    if (caveNoise > 0.76 && depthBelowSurface > 4) {
+    if (caveNoise > 0.76 && depthBelowSurface > 16) {
         blockId = BLOCK_AIR;
         if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }
     }
@@ -170,7 +170,7 @@ fn biome_ocean(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
             if (worldY > 0)  { blockId = 1u;  }
             else            { blockId = 47u; }
         }
-        if (depthBelowSurface > 4) {
+        if (depthBelowSurface > 16) {
             let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
             if (caveNoise > 0.80) {
                 blockId = BLOCK_AIR;

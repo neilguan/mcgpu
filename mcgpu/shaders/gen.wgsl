@@ -153,8 +153,12 @@ fn main(
         // go-crazy #3: worm-tunnel caves. 8 directional walks via hashed offset field.
         // ponytail: 8 hardcoded seeds; ceiling = visible tunnel density ~ matches
         // vanilla cave frequency. Upgrade: parametrize seed count via FrameUbo.
+        // bug_hunt_11: was surfaceHeight - 4 → carves began 5 below surface,
+        // leaving only 5 blocks of solid terrain visible (grass + 3 dirt + 1
+        // stone) before everything got chewed to caves. Push to -16 so surface
+        // shows a proper 17-block-deep solid crust (grass + 3 dirt + 13 stone).
         if ((frame.genFlags & GEN_FLAG_WORM_CAVES) != 0u
-            && worldY < surfaceHeight - 4) {
+            && worldY < surfaceHeight - 16) {
             for (var w: i32 = 0; w < 8; w = w + 1) {
                 let seed = vec3<i32>(w * 31 + 7, w * 17 + 3, w * 13 + 5);
                 let wormPos = vec3<f32>(wpos) * WORM_FREQ + vec3<f32>(f32(seed.x), f32(seed.y), f32(seed.z));
