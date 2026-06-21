@@ -125,6 +125,38 @@ export class Engine {
         }
         this.lastPlayerChunk = playerChunk;
         const r = RENDER_RADIUS;
+        // Evict chunks outside the player's render radius + 1 chunk margin.
+        // bug_hunt_12: arena cap MAX_CHUNKS=2048, allocating 2023 chunks per
+        // position. Moving 1 chunk tried to allocate 2023 more, only ~25 slots
+        // free → silently dropped → "world doesn't generate when I move".
+        // Ponytail: simple chebyshev distance eviction. Upgrade: LRU w/ hot
+        // set tracking when edit history matters.
+        const evictR = r + 2;
+        const toFree: Array<{x: number; y: number; z: number}> = [];
+        for (const [key] of this.cm.coordToHandle) {
+            const [cx, cy, cz] = key.split(',').map(Number);
+            const dx = Math.abs(cx - playerChunk[0]);
+            const dy = Math.abs(cy - playerChunk[1]);
+            const dz = Math.abs(cz - playerChunk[2]);
+            if (dx > evictR || dy > evictR || dz > evictR) {
+                toFree.push({x: cx, y: cy, z: cz});
+            }
+        }
+        for (const c of toFree) {
+            this.cm.free(c);
+        }
+        // Drop cpuVoxels for freed chunks (copy keys to avoid mutate-during-iter)
+        const liveChunks = new Set<number>();
+        for (const h of this.cm.coordToHandle.values()) liveChunks.add(h);
+        const staleMirrors: number[] = [];
+        for (const h of this.cpuVoxels.keys()) {
+            if (!liveChunks.has(h)) staleMirrors.push(h);
+        }
+        for (const h of staleMirrors) this.cpuVoxels.delete(h);
+        for (const h of this.dirtyVoxels.keys()) {
+            if (!liveChunks.has(h)) this.dirtyVoxels.delete(h);
+        }
+
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
                 // ponytail: -5..1 allocates 7 vertical chunks = worldY
