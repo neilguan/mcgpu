@@ -39,7 +39,10 @@ fn atlasUV(localUV: vec2<f32>, tileIndex: u32) -> vec2<f32> {
 @fragment
 fn main(in: VsOut) -> @location(0) vec4<f32> {
     let tile = tileForFace(in.blockId, in.face);
-    let uv = atlasUV(in.uv, tile);
+    // bug_hunt_49: fract() per-block tiling. Mesher emits UV scaled by rect
+    // (w,h); fract wraps to [0,1] so each block within a merged rect samples
+    // the atlas tile exactly once (no stretch across the whole rect).
+    let uv = atlasUV(fract(in.uv), tile);
     let albedo = textureSample(atlasTexture, atlasSampler, uv);
 
     // Per-face shading

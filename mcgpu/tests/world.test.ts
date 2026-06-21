@@ -15,6 +15,12 @@ describe('world constants', () => {
         expect(W.MAX_VERTS).toBe(W.MAX_ACTIVE_CHUNKS * W.MAX_VERTS_PER_CHUNK);
     });
 
+    it('bug_hunt_47: MAX_VERTS byte footprint ≤ 2GiB adapter cap', () => {
+        const ADAPTER_CAP_BYTES = 2147483648;
+        const vertexSSBOBytes = W.MAX_VERTS * W.CHUNK_VERTEX_BYTES;
+        expect(vertexSSBOBytes).toBeLessThanOrEqual(ADAPTER_CAP_BYTES);
+    });
+
     it('biome ids are stable 0..9 with 10 count (bug_hunt_22 expanded palette)', () => {
         expect(W.BIOME_COUNT).toBe(10);
         expect(W.BIOME_PLAINS).toBe(0);
