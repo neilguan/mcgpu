@@ -98,7 +98,12 @@ export class Engine {
             staging.destroy();
             this.cpuVoxels.set(handle, copy);
             this.pendingReadback = null;
-        }).catch(() => { this.pendingReadback = null; });
+        }).catch((e) => {
+            // ponytail: surface silent readback failure — prior .catch(() => ...)
+            // swallowed mapAsync rejections. Loader stuck at 100% was the symptom.
+            console.error(`[readback] h=${handle} failed:`, e);
+            this.pendingReadback = null;
+        });
     }
 
     // Returns chunk handle if data is ready, else null (schedules readback).
@@ -612,13 +617,16 @@ export class Engine {
         // and found nothing → mirror stayed cold → findSpawnY returned null
         // forever → loader stuck at 100%.
         const cy = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
-        // Search a 7x5x7 box around surface anchor (245 chunks); break on
-        // first hit lacking mirror.
+        // bug_hunt_16: prewarm dy was -3..+3 (7 levels) but findSpawnY scans
+        // dy -5..+2 (8 levels). Bottom two chunk rows stayed cold → spawn
+        // never resolved. Aligned: prewarm dy -5..+2, dx/dz still ±3.
         for (let r = 0; r <= 3; r++) {
-            for (let dy = -r; dy <= r; dy++) {
+            for (let dy = -5; dy <= 2; dy++) {
                 for (let dx = -r; dx <= r; dx++) {
                     for (let dz = -r; dz <= r; dz++) {
-                        if (Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) !== r) continue;
+                        // shell constraint applies to x/z only; dy is fixed
+                        // 8-level range, not part of radius ring.
+                        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
                         const h = this.cm.find({ x: cx + dx, y: cy + dy, z: cz + dz });
                         if (h === null) continue;
                         if (this.cpuVoxels.has(h)) continue;

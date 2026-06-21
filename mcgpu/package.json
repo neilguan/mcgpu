@@ -5,7 +5,7 @@
   "description": "GPU-accelerated Minecraft-style voxel engine. WebGPU + TypeScript + Vite.",
   "scripts": {
     "dev": "vite",
-    "app": "vite & sleep 1 && '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe' --app=http://localhost:5173 --user-data-dir=/tmp/mcgpu-chrome-profile",
+    "app": "bash scripts/app.sh",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",

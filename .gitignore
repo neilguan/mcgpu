@@ -14,6 +14,13 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
+# ---- Electron (native Chromium shell) ----
+mcgpu/dist-electron/
+
+# ---- Tauri (mcgpu native shell) ----
+mcgpu/src-tauri/target/
+mcgpu/src-tauri/gen/
+
 # ---- Editor / agent state (per-user, not project artifacts) ----
 # .opencode/ is opencode's local config + cache; not for the repo.
 .opencode/
