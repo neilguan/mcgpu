@@ -37,6 +37,10 @@ trap 'kill $VITE_PID 2>/dev/null' EXIT
     --no-first-run \
     --disable-extensions \
     --disable-pinch \
+<<<<<<< HEAD
     --overscroll-history-navigation=0 \
     --wm-window-angles-disabled
+=======
+    --overscroll-history-navigation=0
+>>>>>>> 4906741 (fix(noise): PCG hash + 16-grad Perlin table, F3 overlay)
 

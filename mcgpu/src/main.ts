@@ -46,37 +46,18 @@ async function main() {
     canvas.addEventListener('click', () => {
         if (!mouseLocked) {
             canvas.requestPointerLock();
-            void requestKeyboardLock();
         }
     });
 
-    // Suppress Chrome accel keys (Ctrl+D bookmark, Ctrl+T newtab, Ctrl+W
-    // close, F5 reload, etc) without breaking sprint. Sprint is on Ctrl so
-    // any JS preventDefault on Ctrl+<letter> also kills sprint+<letter>
-    // movement (bug_hunt_20: blocking Ctrl+D broke sprint strafe right).
-    // Keyboard Lock API: requests exclusive capture of named keys; Chrome
-    // stops processing them as accelerators AND still delivers keydown to
-    // the page. Requires document in fullscreen (we request both on first
-    // click alongside pointer lock).
-    // Keys we want to capture: any gameplay key + dangerous accel chars.
-    // Once locked, Chrome ignores its own accelerators for those keys.
-    const LOCK_KEYS = [
-        'KeyW', 'KeyA', 'KeyS', 'KeyD',                  // movement (Ctrl sprint combos)
-        'KeyF', 'KeyL',                                  // F=toggle pointer lock, L=f3? no F3 is F3
-        'KeyT', 'KeyN', 'KeyH', 'KeyJ', 'KeyB', 'KeyO', 'KeyP',  // non-gameplay accels
-        'F5',
-    ];
-    async function requestKeyboardLock() {
-        try {
-            if (document.fullscreenEnabled && !document.fullscreenElement) {
-                await canvas.requestFullscreen();
-            }
-            // @ts-ignore — keyboard.lock not in lib yet but shipping in Chrome.
-            const k = (navigator as any).keyboard;
-            if (typeof k?.lock === 'function') await k.lock(LOCK_KEYS);
-        } catch { /* swallow — not all browsers support it */ }
-    }
-
+    // bug_hunt_28: was using Keyboard Lock API (navigator.keyboard.lock) to
+    // capture gameplay keys + dangerous Chrome accelerators (Ctrl+T, Ctrl+D,
+    // Ctrl+W, F5). But lock() requires fullscreen, and in fullscreen Chrome
+    // intercepts Backquote/F3/V etc before the page sees them — debug overlay
+    // keys stopped working entirely. --app mode already suppresses most
+    // accelerators (no tabs, no bookmarks bar), so the only real risk is
+    // Ctrl+W closing the window. Targeted guard below handles just that
+    // without breaking sprint (sprint = any Ctrl, forward = W, and
+    // preventDefault on Ctrl+W still dispatches keydown to keysDown).
     document.addEventListener('keydown', (e) => {
         // Suppress browser shortcuts while pointer locked so Ctrl+W / Ctrl+D etc.
         // don't close tab / bookmark / hijack the session.
@@ -84,17 +65,27 @@ async function main() {
             e.preventDefault();
         }
         keysDown.add(e.code);
+        if (e.ctrlKey && (e.code === 'KeyW' || e.code === 'KeyR' || e.code === 'KeyQ')) {
+            // ponytail: prevent Ctrl+W (close window) / Ctrl+R (reload) /
+            // Ctrl+Q (quit) which are the only dangerous --app accels.
+            // Sprint is on Ctrl, so sprint+W still works — preventDefault
+            // stops the browser action but keydown still fires.
+            e.preventDefault();
+        }
         if (e.code === 'KeyF') {
             if (mouseLocked) document.exitPointerLock();
             else canvas.requestPointerLock();
         } else if (e.code === 'F3') {
-            // ponytail: F3 toggles debug overlay (MC-style). preventDefault so
-            // browser doesn't interpret native F3 (search/find-next).
+            // bug_hunt_28: F3 = MC debug overlay. preventDefault stops
+            // Chrome find-in-page from opening.
             e.preventDefault();
-            f3Visible = !f3Visible;
-            f3.classList.toggle('hidden', !f3Visible);
+            toggleDebug();
         }
     });
+    function toggleDebug() {
+        f3Visible = !f3Visible;
+        f3.classList.toggle('hidden', !f3Visible);
+    }
     document.addEventListener('keyup', (e) => {
         keysDown.delete(e.code);
     });
