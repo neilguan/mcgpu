@@ -575,8 +575,7 @@ export class Engine {
     // already-meshed chunks. Calls scheduleReadback which self-gates (1 in
     // flight at a time). Walks in a toroidal spiral so all chunks eventually
     // get mirrored after a bounded number of frames at any camera position.
-    prewarmVoxels(): void {
-        if (this.pendingReadback !== null) return;
+    prewarmVoxels(): void {        if (this.pendingReadback !== null) return;
         const cx = W.worldToChunk(this.camera.pos[0]);
         const cy = W.worldToChunk(this.camera.pos[1]);
         const cz = W.worldToChunk(this.camera.pos[2]);
@@ -602,5 +601,42 @@ export class Engine {
                 }
             }
         }
+    }
+
+    // Find highest solid block Y in a small area around (worldX, worldZ).
+    // Scans cpuVoxels mirror for chunks within RADIUS chunks of (cx, cz).
+    // Returns null if any chunk in the scan area lacks a cpuVoxels mirror
+    // yet — caller should retry next frame. Used to drop the player onto
+    // the surface after chunks generate.
+    findSpawnY(worldX: number, worldZ: number, radius: number = 2): number | null {
+        const cx = W.worldToChunk(worldX);
+        const cz = W.worldToChunk(worldZ);
+        let maxY: number | null = null;
+        for (let dz = -radius; dz <= radius; dz++) {
+            for (let dx = -radius; dx <= radius; dx++) {
+                // Find chunk handle for each XZ in this column stack — need
+                // the highest Y across all allocated vertical chunks here.
+                // Walk the column's cube handles (vertical stack).
+                for (let dy = -5; dy <= 2; dy++) {
+                    const h = this.cm.find({ x: cx + dx, y: dy, z: cz + dz });
+                    if (h === null) continue;
+                    const vox = this.cpuVoxels.get(h);
+                    if (!vox) return null;  // mirror cold — retry next frame
+                    // Scan top-down for first non-air voxel in this chunk.
+                    for (let ly = W.CHUNK_DIM - 1; ly >= 0; ly--) {
+                        for (let lz = 0; lz < W.CHUNK_DIM; lz++) {
+                            for (let lx = 0; lx < W.CHUNK_DIM; lx++) {
+                                if (vox[W.voxelIndex(lx, ly, lz)] !== W.BLOCK_AIR) {
+                                    const worldY = (dy * W.CHUNK_DIM) + ly + 1;  // +1 = stand on top
+                                    if (maxY === null || worldY > maxY) maxY = worldY;
+                                    break;  // found topmost in this column, move to next
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return maxY;
     }
 }
