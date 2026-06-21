@@ -144,9 +144,13 @@ fn dispatch_biome_block(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) 
 
         // Cave carve only below surface-stable depth (16). Surface zone stays
         // solid so terrain doesn't get cheese holes in plains.
+        // bug_hunt_40: was ridgedFbm > 0.80 (20% of underground voxels carve) →
+        // Swiss cheese. Tightened to 0.88 (~5% carve volume — concentrated
+        // caverns, not pervasive). Combined with cheese + worm tightening in
+        // gen.wgsl, total underground carve ~5-8% (was 25-30%).
         if (depthBelowSurface > 16) {
             let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-            if (caveNoise > 0.80) {
+            if (caveNoise > 0.88) {
                 blockId = BLOCK_AIR;
                 if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }  // lava
             }

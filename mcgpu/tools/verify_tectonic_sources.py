@@ -56,13 +56,17 @@ class Source:
 # MOUNT squared killed most peak volume. Fix: bump frequencies 3-5x so
 # cycles are 80-200 blocks (visible in r=6 render radius) + amplitudes 2x
 # for dramatic terrain. Tuned empirically against fBm real-output range.
+# bug_hunt_40: amplitudes still flat — land band looked uniform. Bumped
+# ELEV_MULT 28→42 (visible rolling hills), HILL_MULT 12→22 (sharper local
+# bumps), HILL_FREQ 0.04→0.06 (16-block cycle: near-Nyquist detail). Now
+# surface varies ~±80 blocks across 100-block distances.
 SOURCES: list[Source] = [
     Source("CONT",   freq=0.00500, octaves=4, mult=60.0,  offset=0.0,
            rationale="continents; bump freq 5x so 200-block cycle visible in r=6"),
-    Source("ELEV",   freq=0.01500, octaves=5, mult=28.0,  offset=0.0,
-           rationale="elevation; 66-block cycle, 2x prior amp"),
-    Source("HILL",   freq=0.04000, octaves=3, mult=12.0,   offset=0.0,
-           rationale="local hills; 25-block cycle for small bumps"),
+    Source("ELEV",   freq=0.01500, octaves=5, mult=42.0,  offset=0.0,
+           rationale="elevation; 66-block cycle, 1.5x prior amp for visible hills"),
+    Source("HILL",   freq=0.06000, octaves=3, mult=22.0,   offset=0.0,
+           rationale="local hills; 16-block cycle near-Nyquist detail, 2x amp"),
     Source("RIDGE",  freq=0.01000, octaves=4, mult=110.0,  offset=0.0,
            rationale="sharp mountain spines; 100-block cycle, bigger amp"),
     Source("VALLEY", freq=0.01000, octaves=4, mult=-30.0,  offset=-10.0,

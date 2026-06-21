@@ -102,14 +102,19 @@ def blended_surface(c: float, source_sum: float) -> float:
 # tectonic: cave/cheese.json. noise(carve_cheese, xz=1, y=0.666) + 0.27
 # (cheese_additive), clamped to [-1, 1]. Cave region = noise + additive < 0
 # in vanilla density terms. For our heightmap path, carve when
-# noise + additive < CHEESE_THRESH (-0.18 → modest cavern density).
+# noise + additive < CHEESE_THRESH.
+# bug_hunt_40: was CHEESE_THRESH=-0.18 → perlin3 < -0.45 = 25% of voxels carve
+# → underground Swiss cheese. Tightened to -0.55 (perlin3 < -0.82 = ~5% of
+# voxels) so caves are concentrated pockets, not pervasive. Also bumped
+# CHEESE_MIN_DEPTH 24→32 so surface crust is a proper 33-block deep solid
+# layer (grass + 3 dirt + 29 stone) before any cheese carve fires.
 CHEESE_FREQ    = 0.025   # 40-block cycle; same family as worm-tunnel
 CHEESE_Y_SCALE = 0.666   # tectonic cave/cheese.json y_scale=2/3 (squash vertical)
 CHEESE_ADDITIVE = 0.27   # tectonic __constants/cave/cheese_additive.json
-CHEESE_THRESH  = -0.18   # carve thresh (post-additive); tuned for modest caverns
+CHEESE_THRESH  = -0.55   # carve thresh (post-additive); tightened from -0.18
 
 # Cave cheese carve only below surface-stable depth (avoid Swiss-cheese plains).
-CHEESE_MIN_DEPTH = 24    # blocks below surface before cheese carve applies
+CHEESE_MIN_DEPTH = 32    # blocks below surface before cheese carve applies
 
 
 # ---- mountain weathering ----

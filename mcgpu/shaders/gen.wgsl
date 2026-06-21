@@ -36,11 +36,11 @@ const CONT_MULT     : f32 = 60.0;
 const CONT_OFFSET   : f32 = 0.0;
 const ELEV_FREQ     : f32 = 0.015000;
 const ELEV_OCTAVES  : i32 = 5;
-const ELEV_MULT     : f32 = 28.0;
+const ELEV_MULT     : f32 = 42.0;
 const ELEV_OFFSET   : f32 = 0.0;
-const HILL_FREQ     : f32 = 0.040000;
+const HILL_FREQ     : f32 = 0.060000;
 const HILL_OCTAVES  : i32 = 3;
-const HILL_MULT     : f32 = 12.0;
+const HILL_MULT     : f32 = 22.0;
 const HILL_OFFSET   : f32 = 0.0;
 const RIDGE_FREQ     : f32 = 0.010000;
 const RIDGE_OCTAVES  : i32 = 4;
@@ -76,8 +76,8 @@ const BAND_BLEND_WIDTH           : f32 = 0.050;
 const CHEESE_FREQ                : f32 = 0.025000;
 const CHEESE_Y_SCALE             : f32 = 0.666;
 const CHEESE_ADDITIVE            : f32 = 0.270;
-const CHEESE_THRESH              : f32 = -0.180;
-const CHEESE_MIN_DEPTH           : i32 = 24;
+const CHEESE_THRESH              : f32 = -0.550;
+const CHEESE_MIN_DEPTH           : i32 = 32;
 
 const WEATHERING_FREQ            : f32 = 0.025000;
 const WEATHERING_MULT            : f32 = 20.000;
@@ -144,8 +144,8 @@ const SLOPE_UPPER_TO_Y   : i32 = 310;
 const SLOPE_UPPER_FROM_V : f32 = 1.0;
 const SLOPE_UPPER_TO_V   : f32 = 0.0;
 const EROSION_FREQ      : f32 = 0.015625;  // = 0.25/16 from tectonic xz_scale=0.25
-const EROSION_MULT      : f32 = 6.0;
-const EROSION_THRESH    : f32 = 0.5;
+const EROSION_MULT      : f32 = 12.0;
+const EROSION_THRESH    : f32 = 0.35;
 const RIVER_FREQ        : f32 = 0.0015;     // wide meander (~1 cycle per 660 blocks)
 const RIVER_WIDTH       : i32 = 6;          // half-width in world blocks
 const RIVER_DEPTH       : f32 = 32.0;      // density subtracted inside river band
@@ -339,14 +339,19 @@ fn main(
         // leaving only 5 blocks of solid terrain visible (grass + 3 dirt + 1
         // stone) before everything got chewed to caves. Push to -16 so surface
         // shows a proper 17-block-deep solid crust (grass + 3 dirt + 13 stone).
+        // bug_hunt_40: tighten tunnel radius 0.06→0.04 (narrower veins) + push
+        // depth -16→-24 so surface crust is 25 blocks deep. Combined w/ cheese
+        // carve tightened (-0.55) + dispatch_biome_block cave carve (>0.80
+        // ridged threshold), total carve volume ~5-8% of underground voxels
+        // (was 25-30% → Swiss cheese).
         if ((frame.genFlags & GEN_FLAG_WORM_CAVES) != 0u
-            && worldY < surfaceHeight - 16) {
+            && worldY < surfaceHeight - 24) {
             for (var w: i32 = 0; w < 8; w = w + 1) {
                 let seed = vec3<i32>(w * 31 + 7, w * 17 + 3, w * 13 + 5);
                 let wormPos = vec3<f32>(wpos) * WORM_FREQ + vec3<f32>(f32(seed.x), f32(seed.y), f32(seed.z));
                 let n = perlin3(wormPos);
                 // Carve if within radius of worm tunnel centerline (n near 0).
-                if (abs(n) < 0.06) {
+                if (abs(n) < 0.04) {
                     blockId = BLOCK_AIR;
                     if (worldY < -48) { blockId = 21u; }  // lava floor
                     break;

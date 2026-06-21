@@ -37,9 +37,12 @@ SLOPE_UPPER_TO_V   = 0.0
 # We add a 2-octave fBm at this frequency, scaled by EROSION_MULT (=4 in
 # vanilla tectonic terrain_spline/offset). When noise > 0.5, subtract depth
 # from surfaceHeight. Below 0.5, ground is unweathered (preserves valleys).
+# bug_hunt_40: erosion too gentle — surface uniform within bands. Lowered
+# threshold 0.5→0.35 (60% of ridged noise range now triggers weathering) +
+# MULT 6→12 (deeper hollows, ~2x amplitude). Surfaces gain rolling variation.
 EROSION_FREQ  = 0.25 / 16.0   # tectonic xz_scale=0.25 means 1 block in 4 of noise
-EROSION_MULT  = 6.0            # controls depth of erosion hollows
-EROSION_THRESH = 0.5           # noise > this means eroded
+EROSION_MULT  = 12.0           # controls depth of erosion hollows
+EROSION_THRESH = 0.35           # noise > this means eroded
 
 
 # ---- Underground rivers ----
