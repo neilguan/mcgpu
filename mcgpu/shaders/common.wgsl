@@ -70,10 +70,12 @@ struct ChunkTable {
     chunks: array<ChunkInfo>,
 };
 
-// Voxel arena: 4 voxels per u32 word (8 bits each). Indexed by slot*CHUNK_VOL/4 + word_idx.
-// Old impl used uint8_t directly; WGSL storage buffers require u32 stride.
-// Ponytail: 8-bit packing via u32 words is simpler than a separate addr-translation SSBO.
-// Ceiling: wastes 0 bytes (4 vox/u32 = exact), ceiling = same mem cost as u8 array.
+// Voxel arena: 1 voxel per u32 (low 8 bits). Indexed by slot*CHUNK_VOL + idx.
+// bug_hunt_10: was 4 voxels packed per u32 — writeVoxel's read-modify-write
+// raced between invocations with lx=0..3 (same u32 word, different bytes).
+// Last writer won → 3 of 4 X-columns erased per word → "1 in 4 blocks
+// generates along X" symptom. 1-voxel-per-u32 means each write hits a unique
+// address → no race. Costs 4x memory (2MB→8MB arena); trivial.
 @group(0) @binding(0) var<storage, read_write> voxelArena: array<u32>;
 
 @group(0) @binding(1) var<storage, read_write> chunkTable: ChunkTable;
@@ -201,20 +203,16 @@ struct VsOut {
     @location(6) @interpolate(flat) light: u32,
 };
 
-// Read 1 voxel (8-bit) from packed u32 word. Old impl used uint8_t directly.
+// Read/write 1 voxel (8-bit, low byte of u32 slot). bug_hunt_10: was packed
+// 4-per-u32 with non-atomic rmw → race condition erased 3 of 4 X-columns.
 fn readVoxel(slot: u32, p: vec3<u32>) -> u32 {
     let idx = slot * CHUNK_VOL + voxelIndex(p);
-    let word = idx >> 2u;           // /4
-    let byte = idx & 3u;            // %4
-    return (voxelArena[word] >> (byte * 8u)) & 0xFFu;
+    return voxelArena[idx] & 0xFFu;
 }
 
 fn writeVoxel(slot: u32, p: vec3<u32>, val: u32) {
     let idx = slot * CHUNK_VOL + voxelIndex(p);
-    let word = idx >> 2u;
-    let byte = idx & 3u;
-    let mask = ~(0xFFu << (byte * 8u));
-    voxelArena[word] = (voxelArena[word] & mask) | ((val & 0xFFu) << (byte * 8u));
+    voxelArena[idx] = val & 0xFFu;
 }
 
 // FACE_NORMALS[6]: face enum (0=+X,1=-X,2=+Y,3=-Y,4=+Z,5=-Z) -> normal.

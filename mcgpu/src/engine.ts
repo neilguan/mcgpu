@@ -53,9 +53,9 @@ export class Engine {
     // CPU voxel mirror, populated lazily via GPU readback. Sparse: only chunks
     // touched by the player (or read by raycast) get mirrored. ponytail: keeps
     // memory + bandwidth low; full 32MB readback would tank perf.
-    cpuVoxels: Map<number, Uint8Array> = new Map();
+    cpuVoxels: Map<number, Uint32Array> = new Map();
     pendingReadback: number | null = null;  // single in-flight readback handle
-    dirtyVoxels: Map<number, Uint8Array> = new Map();  // pending GPU voxel writes
+    dirtyVoxels: Map<number, Uint32Array> = new Map();  // pending GPU voxel writes
     // Perf counters — accessible from main.ts for F3 overlay.
     perf: PerfCounters = emptyPerf();
 
@@ -73,20 +73,21 @@ export class Engine {
         if (this.cpuVoxels.has(handle)) return;
         this.pendingReadback = handle;
         const dev = this.gpu.device;
+        const bytes = W.CHUNK_VOL * 4;  // bug_hunt_10: 1 voxel per u32
         const staging = dev.createBuffer({
-            size: W.CHUNK_VOL,  // 4096 bytes
+            size: bytes,
             usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
         const enc = dev.createCommandEncoder();
         enc.copyBufferToBuffer(
-            this.gpu.voxelArena, handle * W.CHUNK_VOL * 1,  // 1 byte per voxel
+            this.gpu.voxelArena, handle * bytes,
             staging, 0,
-            W.CHUNK_VOL,
+            bytes,
         );
         dev.queue.submit([enc.finish()]);
         staging.mapAsync(GPUMapMode.READ).then(() => {
-            const view = staging.getMappedRange(0, W.CHUNK_VOL);
-            const copy = new Uint8Array(view.slice(0));  // detach from staging buffer
+            const view = staging.getMappedRange(0, bytes);
+            const copy = new Uint32Array(view.slice(0));  // detach from staging buffer
             staging.unmap();
             staging.destroy();
             this.cpuVoxels.set(handle, copy);
@@ -95,7 +96,7 @@ export class Engine {
     }
 
     // Returns chunk handle if data is ready, else null (schedules readback).
-    ensureCpuVoxels(handle: number): Uint8Array | null {
+    ensureCpuVoxels(handle: number): Uint32Array | null {
         const v = this.cpuVoxels.get(handle);
         if (v) return v;
         this.scheduleReadback(handle);
@@ -193,14 +194,14 @@ export class Engine {
         device.queue.writeBuffer(gpu.jobListActive, 0, activeJobs.ssbo as unknown as BufferSource);
 
         // 1b. Flush dirty CPU voxel writes back to GPU before mesh re-runs.
-        // ponytail: each dirty chunk's full 4096-byte slice is rewritten; fine-
-        // grained per-voxel writes would need 4-byte aligned offsets (WebGPU
-        // writeBuffer requirement). 4KB per edited chunk is negligible.
+        // bug_hunt_10: 1 voxel per u32 — writeBuffer offset is handle*bytes,
+        // upload size is CHUNK_VOL*4 bytes per chunk. Trivial overhead.
         if (this.dirtyVoxels.size > 0) {
+            const bytes = W.CHUNK_VOL * 4;
             for (const [handle, vox] of this.dirtyVoxels) {
                 device.queue.writeBuffer(
                     gpu.voxelArena,
-                    handle * W.CHUNK_VOL,
+                    handle * bytes,
                     vox as unknown as BufferSource,
                 );
             }

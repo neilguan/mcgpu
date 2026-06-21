@@ -86,8 +86,9 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     });
 
     const blockRegistry = B.loadBlockRegistry();
-    const voxelBytes = W.MAX_CHUNKS * W.CHUNK_VOL;  // 1 voxel = 1 byte packed in u32 array
-    const voxelArenaBytes = Math.ceil(voxelBytes / 4) * 4;
+    // bug_hunt_10: 1 voxel per u32 (was 4 packed per u32 → race erased 3 of 4
+    // X-columns). 4x memory cost (2MB→8MB); trivial.
+    const voxelArenaBytes = W.MAX_CHUNKS * W.CHUNK_VOL * 4;
 
     // SSBO allocations
     // bug_hunt_9: voxelArena needs COPY_SRC for break/place readback

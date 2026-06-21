@@ -198,4 +198,22 @@ describe('WGSL source invariants', () => {
         // not the valley-belt-at-zero-crossing pattern).
         expect(src).toContain('tectonicInvert(simplex3(pValley))');
     });
+
+    it('common.wgsl: readVoxel/writeVoxel use 1-voxel-per-u32 (no packing)', () => {
+        // bug_hunt_10: was 4 voxels packed per u32 word. writeVoxel's
+        // non-atomic read-modify-write raced between invocations lx=0..3
+        // (same u32 word, different bytes). Last writer won → 3 of 4
+        // X-columns erased per word → "1 in 4 blocks generates along X".
+        // Fix: 1 voxel per u32. Each write hits a unique address → no race.
+        // Cost: 4x memory (2MB→8MB); trivial.
+        const src = readShader('common.wgsl');
+        // readVoxel returns voxelArena[idx] & 0xFFu directly (no word/byte split)
+        expect(src).toMatch(/voxelArena\[idx\] & 0xFFu/);
+        // writeVoxel uses direct assignment (no read-modify-write)
+        expect(src).toMatch(/voxelArena\[idx\] = val & 0xFFu/);
+        // No more bit-shift byte extraction (word>>2, idx&3u, byte*8u)
+        expect(src).not.toContain('idx >> 2u');
+        expect(src).not.toContain('idx & 3u');
+        expect(src).not.toContain('byte * 8u');
+    });
 });
