@@ -234,14 +234,17 @@ async function main() {
 
             // Spawn as soon as inner core is meshed + CPU mirror has any solid.
             if (meshed >= target) {
-                const spawnY = engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
+                // bug_hunt_23: try heightmap SSBO fast-path first (1KB/chunk
+                // readback). Falls back to voxel mirror if heightmap empty.
+                const spawnYHM = engine.findSpawnYFromHeightmap(camera.pos[0], camera.pos[2], 2);
+                const spawnY = spawnYHM ?? engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
                 if (spawnY !== null) {
                     // +1 = stand on top of highest block (eye at top-block Y + 1).
                     camera.pos = [camera.pos[0], spawnY + 1, camera.pos[2]];
                     spawnResolved = true;
                     engine.playerSpawned = true;  // CubicChunks borrow: anchor Y to player now
                     loader.classList.add('hidden');
-                    console.log(`[spawn] resolved y=${spawnY + 1}, ${meshed} chunks ready`);
+                    console.log(`[spawn] resolved y=${spawnY + 1}, ${meshed} chunks ready${spawnYHM !== null ? ' [heightmap]' : ' [voxel mirror]'}`);
                 }
             }
         }

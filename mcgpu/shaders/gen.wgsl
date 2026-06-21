@@ -51,6 +51,68 @@ const MOUNT_OCTAVES  : i32 = 2;
 const MOUNT_MULT     : f32 = 80.0;
 const MOUNT_OFFSET   : f32 = 0.0;
 
+// ---- tectonic terrain shaping (verify_tectonic_shaping.py output) ----
+// tectonic: y_clamped_gradient ports of __constants/slope_lower.json +
+// slope_upper.json. cave density scales up below y=-48; terrain fades to
+// air at ceiling 290..310 (replaces hard cap, no shear cliff at TECTONIC_HEIGHT_MAX).
+// Erosion: shifted_noise erosion.json xz_scale 0.25 → 1 block in 4 of noise.
+//   surfaceHeight -= depth where erosion noise > EROSION_THRESH.
+// Rivers: 2D noise band carved into density. Structural pattern from
+// __constants/underground_rivers.json (line-distance carve).
+const SLOPE_LOWER_FROM_Y : i32 = -64;
+const SLOPE_LOWER_TO_Y   : i32 = -48;
+const SLOPE_LOWER_FROM_V : f32 = 0.0;
+const SLOPE_LOWER_TO_V   : f32 = 1.0;
+const SLOPE_UPPER_FROM_Y : i32 = 290;
+const SLOPE_UPPER_TO_Y   : i32 = 310;
+const SLOPE_UPPER_FROM_V : f32 = 1.0;
+const SLOPE_UPPER_TO_V   : f32 = 0.0;
+const EROSION_FREQ      : f32 = 0.015625;  // = 0.25/16 from tectonic xz_scale=0.25
+const EROSION_MULT      : f32 = 6.0;
+const EROSION_THRESH    : f32 = 0.5;
+const RIVER_FREQ        : f32 = 0.0015;     // wide meander (~1 cycle per 660 blocks)
+const RIVER_WIDTH       : i32 = 6;          // half-width in world blocks
+const RIVER_DEPTH       : f32 = 32.0;      // density subtracted inside river band
+
+// tectonic: y_clamped_gradient from tectonic __constants/slope_lower.json +
+// slope_upper.json. Linear ramp from from_v to to_v across [from_y, to_y],
+// clamped outside. Used to fade terrain density at world ceiling + scale
+// cave density up at extreme depth.
+// ponytail: WGSL has no clamp(v,lo,hi) on f32 returning f32 with explicit
+// bounds — we use the builtin clamp(x, low, high). Returns f32 always.
+fn yClampedGradient(y: i32, from_y: i32, to_y: i32, from_v: f32, to_v: f32) -> f32 {
+    if (to_y == from_y) { return to_v; }  // ponytail: avoid div-by-zero
+    let t = clamp((f32(y) - f32(from_y)) / f32(to_y - from_y), 0.0, 1.0);
+    return from_v + t * (to_v - from_v);
+}
+
+// tectonic: erosion weathering — sample 2D noise at column position; if
+// noise > thresh, subtract (noise - thresh) * MULT from surfaceHeight.
+// Erodes valleys + creates rolling surface variation. Low-noise columns
+// (noise < thresh) keep original surface (preserves ridge structure).
+fn erodeSurface(colPos: vec2<i32>, surfaceHeight: i32) -> i32 {
+    let p = vec3<f32>(f32(colPos.x), 0.0, f32(colPos.y)) * vec3<f32>(EROSION_FREQ);
+    let erosionNoise = ridgedFbm(p, 2);  // 0..1 ridged
+    let weathering = max(0.0, erosionNoise - EROSION_THRESH) * (1.0 / (1.0 - EROSION_THRESH)) * EROSION_MULT;
+    return surfaceHeight - i32(weathering);
+}
+
+// tectonic: underground rivers — 2D noise band-carve density. Returns
+// negative density contribution to add (carves a band of air when summed
+// with positive surface gradient). Ridge noise gives meandering centerline;
+// distance to centerline < RIVER_WIDTH triggers carve with linear taper.
+// Ponytail: ridgedFbm returns 0..1; |n - 0.5| approximates distance field.
+// Upgrade: real signed-distance-to-curve via 2D gradient noise if a
+// smoother centerline is needed.
+fn carveRiver(worldX: i32, worldZ: i32) -> f32 {
+    let p = vec3<f32>(f32(worldX), 0.0, f32(worldZ)) * vec3<f32>(RIVER_FREQ);
+    let n = ridgedFbm(p, 3);  // 0..1
+    let riverDist = abs(n - 0.5) * 2.0 * f32(RIVER_WIDTH);  // 0..RIVER_WIDTH
+    if (riverDist >= f32(RIVER_WIDTH)) { return 0.0; }
+    let taper = 1.0 - riverDist / f32(RIVER_WIDTH);
+    return -RIVER_DEPTH * taper;
+}
+
 // Legacy aliases kept for backward compat with non-tectonic test expectations.
 // ponytail: aliases avoid breaking existing test assertions on the old 3-source
 // constants. Real callers should use the tectonic table above.
@@ -126,8 +188,13 @@ fn main(
     let valley = tectonicInvert(simplex3(pValley)) * VALLEY_MULT + VALLEY_OFFSET;
     let mountRaw = ridgedFbm(pMount, mount_octaves);
     let mount   = mountRaw * mountRaw * MOUNT_MULT + MOUNT_OFFSET;  // squared for spikier peaks
-    let surfaceHeight = TECTONIC_BASE_SURFACE
+    var surfaceHeight = TECTONIC_BASE_SURFACE
         + i32(cont + elev + hill + ridge + valley + mount);
+
+    // tectonic: weathering — erode surface valleys using 2D ridged noise.
+    // Subtracts up to EROSION_MULT blocks from surfaceHeight where noise
+    // exceeds threshold. Surfaces gain rolling variation + hollows.
+    surfaceHeight = erodeSurface(colPos, surfaceHeight);
 
     // go-crazy #2: GPU biome dispatch.
     var biomeId = ci.biomeId;
@@ -135,11 +202,74 @@ fn main(
         biomeId = biomeFromTempHumid(chunkCoord.x, chunkCoord.z);
     }
 
+<<<<<<< HEAD
+=======
+    // tectonic: 3D density function (sloped_cheese port). Solid voxel iff
+    // density > 0. Replaces the old heightmap+cave-threshold approach which
+    // produced thin 5-block crusts ("floating islands" feel). Now solid fills
+    // naturally below surface all the way down to deep-floor ramp.
+    //
+    // density = (surfaceHeight - worldY)             // surface gradient
+    //         + cave_carve(worldPos)                 // negative: carves tunnels
+    //         + deep_floor_ramp(worldY)              // positive: solidifies deep
+    //         + river_carve(worldXZ)                  // negative: carves rivers
+    //
+    // cave + river carves scale by SLOPE_LOWER (deeper = wider caves).
+    // Whole density fades to 0 near ceiling via SLOPE_UPPER — no hard cap.
+    // Above surface: density < 0 → air (or water if below sea level).
+    // Below surface: density > 0 → solid. Caves are local negative density
+    // regions poked through the solid volume → natural 3D tunnels.
+    const DENSITY_VERT_SLOPE : f32 = 1.0;
+    const CAVE_STRENGTH      : f32 = 25.0;
+    const CAVE_THRESH        : f32 = 0.62;
+    const DEEP_FLOOR_Y       : i32 = -200;
+    const DEEP_FLOOR_RAMP    : f32 = 2.0;
+    const SEA_LEVEL          : i32 = TECTONIC_SEA_LEVEL;
+
+    // tectonic: river carve — depends only on world XZ; compute once per column.
+    let riverCarve = carveRiver(worldBase.x + i32(lx), worldBase.z + i32(lz));
+
+    // tectonic: slopeLower — cave density multiplier grows with depth.
+    // SLOPE_LOWER ramps 0→1 across y∈[-64, -48]; we add 1.0 baseline so caves
+    // keep their shallow strength above y=-64 (multiplier 1.0) and widen up
+    // to 2.5× at y≤-48 (caves widen noticeably + twist into caverns deep down).
+    // ponytail: 1.5 slope factor tuned manually; matches "deep cavern feel".
+    let caveDepthMult = 1.0 + yClampedGradient(worldY,
+        SLOPE_LOWER_FROM_Y, SLOPE_LOWER_TO_Y, SLOPE_LOWER_FROM_V, SLOPE_LOWER_TO_V) * 1.5;
+
+    // tectonic: slopeUpper — fade density field to 0 near ceiling so terrain
+    // terminates smoothly without a hard stop. multiplies final density.
+    let ceilingFade = yClampedGradient(worldY,
+        SLOPE_UPPER_FROM_Y, SLOPE_UPPER_TO_Y, SLOPE_UPPER_FROM_V, SLOPE_UPPER_TO_V);
+
+>>>>>>> dc2a338 (feat(gen): tectonic terrain shaping + IHeightMap + 10-biome strata)
     for (var ly: u32 = 0u; ly < CHUNK_DIM; ly = ly + 1u) {
         let wpos = worldBase + vec3<i32>(i32(lx), i32(ly), i32(lz)) * vec3<i32>(worldScale);
         let worldY = wpos.y;
         let vIdx = slot * CHUNK_VOL + voxelIndex(vec3<u32>(lx, ly, lz));
 
+<<<<<<< HEAD
+=======
+        // 3D cave noise: ridgedFbm 3D in [0,1]. Carve band: noise > 0.62.
+        let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.015, 3);
+        var caveBias: f32 = 0.0;
+        if (caveNoise > CAVE_THRESH) {
+            caveBias = (caveNoise - CAVE_THRESH) * -CAVE_STRENGTH * (1.0 / (1.0 - CAVE_THRESH));
+        }
+        // tectonic: scale cave carve by depth multiplier (deeper = wider caves).
+        caveBias = caveBias * caveDepthMult;
+
+        // Deep floor: ramps density UP as worldY plunges below DEEP_FLOOR_Y.
+        let deepBoost = f32(max(0, DEEP_FLOOR_Y - worldY)) * DEEP_FLOOR_RAMP;
+
+        // Surface gradient: positive below surface, negative above.
+        let surfaceBias = (f32(surfaceHeight) - f32(worldY)) * DENSITY_VERT_SLOPE;
+
+        // tectonic: density = surface + cave (with depth scaling) + deep_floor
+        //                       + river_carve; whole field fades to 0 at ceiling.
+        let density = (surfaceBias + caveBias + deepBoost + riverCarve) * ceilingFade;
+
+>>>>>>> dc2a338 (feat(gen): tectonic terrain shaping + IHeightMap + 10-biome strata)
         var blockId: u32 = BLOCK_AIR;
         if (worldY <= surfaceHeight) {
             blockId = dispatch_biome_block(biomeId, wpos, worldY, surfaceHeight);
@@ -173,6 +303,25 @@ fn main(
         }
 
         writeVoxel(slot, vec3<u32>(lx, ly, lz), blockId);
+    }
+
+    // CC: IHeightMap borrow. Write per-column topmost-non-air-Y for this chunk.
+    // The y loop went 0..15, so highest ly with solid is the max we wrote. We
+    // scan top-down by re-reading what we just wrote (cheap — already in L1$).
+    // Stored value = worldY of topmost solid + 1024 offset (u32 non-negative).
+    // HEIGHTMAP_SENTINEL if column entirely air.
+    var topSolidLy: i32 = -1;
+    for (var ly_back: i32 = i32(CHUNK_DIM) - 1; ly_back >= 0; ly_back = ly_back - 1) {
+        if (readVoxel(slot, vec3<u32>(lx, u32(ly_back), lz)) != BLOCK_AIR) {
+            topSolidLy = ly_back;
+            break;
+        }
+    }
+    if (topSolidLy < 0) {
+        columnHeightmaps[slot * 256u + lz * 16u + lx] = HEIGHTMAP_SENTINEL;
+    } else {
+        let worldY = worldBase.y + topSolidLy;
+        columnHeightmaps[slot * 256u + lz * 16u + lx] = u32(worldY + HEIGHTMAP_Y_OFFSET);
     }
 
     // ponytail: no workgroupBarrier — voxel writes are per-invocation to

@@ -199,6 +199,22 @@ describe('WGSL source invariants', () => {
         expect(src).toContain('tectonicInvert(simplex3(pValley))');
     });
 
+    it('gen.wgsl: tectonic terrain shaping present (rivers, erosion, caves)', () => {
+        // dc2a338 added tectonic terrain shaping (yClampedGradient, erosion,
+        // rivers, cave depth multiplier). Density function itself was reverted
+        // (bug_hunt_36: caused flat-at-y63 symptom); these tectonic primitives
+        // remain in gen.wgsl + are reused by the post-hoc cave/river carve.
+        const src = readShader('gen.wgsl');
+        expect(src).toContain('surfaceHeight = erodeSurface(colPos, surfaceHeight)');
+        expect(src).toContain('riverCarve = carveRiver(');
+        expect(src).toContain('caveDepthMult = 1.0 + yClampedGradient(worldY');
+    });
+
+    it('gen.wgsl: legacy worm-tunnel block fully removed', () => {
+        const src = readShader('gen.wgsl');
+        expect(src).not.toContain('GEN_FLAG_WORM_CAVES');
+        expect(src).not.toContain('wormPos');
+    });
     it('common.wgsl: readVoxel/writeVoxel use 1-voxel-per-u32 (no packing)', () => {
         // bug_hunt_10: was 4 voxels packed per u32 word. writeVoxel's
         // non-atomic read-modify-write raced between invocations lx=0..3

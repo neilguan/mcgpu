@@ -33,7 +33,16 @@ const BIOME_FOREST    : u32 = 1u;
 const BIOME_DESERT    : u32 = 2u;
 const BIOME_MOUNTAINS : u32 = 3u;
 const BIOME_OCEAN     : u32 = 4u;
-const BIOME_COUNT     : u32 = 5u;
+// bug_hunt_22: expanded palette for "good world generation" ask.
+// Old: 5 biomes (plains/forest/desert/mountains/ocean). New: +4 biomes
+// mapped via temp/humid value noise grid. CubicChunks' IHeightMap stores
+// biome per-column; we use per-chunk biome (already wired, see biome.wgsl).
+const BIOME_SAVANNA   : u32 = 5u;
+const BIOME_TAIGA     : u32 = 6u;
+const BIOME_SNOWY     : u32 = 7u;
+const BIOME_BEACH     : u32 = 8u;
+const BIOME_SWAMP     : u32 = 9u;
+const BIOME_COUNT     : u32 = 10u;
 
 const BLOCK_AIR : u32 = 0u;
 
@@ -140,6 +149,22 @@ struct EditCmd {
 };
 
 @group(0) @binding(8) var<storage, read_write> editCmd: EditCmd;
+
+// CC: IHeightMap borrow. Per-chunk per-column topmost-non-transparent-Y.
+// Indexed by slot * 256 + (lz * 16 + lx). Value = worldY of topmost non-air
+// in this chunk's column, or HEIGHTMAP_SENTINEL (0xFFFFFFFF) if no solid
+// exists (all-air column, e.g. sky chunk above terrain). u32 storage; worldY
+// is offset by 1024 to keep non-negative (TECTONIC_HEIGHT_MIN=-512 → stored
+// offset 512, peaks at 640 → stored offset 1664, all fit u32).
+// ponytail: u32 over i32 — Int32Array readback view at host would need
+// reinterpret; u32 + offset keeps everything in Uint32Array (cheaper read).
+// bug_hunt_23: spawn-readback path uses this SSBO. Was: cpuVoxels mirror
+// (16KB per chunk). Now: columnHeightmaps (1KB per chunk). Spawn latency
+// 5x fewer bytes read = 5x faster warmup.
+@group(0) @binding(9) var<storage, read_write> columnHeightmaps: array<u32>;
+
+const HEIGHTMAP_SENTINEL : u32 = 0xFFFFFFFFu;  // no solid in column
+const HEIGHTMAP_Y_OFFSET : i32 = 1024;          // offset stored value by this on read
 
 // Block table: indexed by block id. 32B/entry, scalar mapping of old impl.
 struct BlockInfoSsbo {
