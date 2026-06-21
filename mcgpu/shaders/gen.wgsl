@@ -227,18 +227,10 @@ fn main(
     // tectonic: river carve — depends only on world XZ; compute once per column.
     let riverCarve = carveRiver(worldBase.x + i32(lx), worldBase.z + i32(lz));
 
-    // tectonic: slopeLower — cave density multiplier grows with depth.
-    // SLOPE_LOWER ramps 0→1 across y∈[-64, -48]; we add 1.0 baseline so caves
-    // keep their shallow strength above y=-64 (multiplier 1.0) and widen up
-    // to 2.5× at y≤-48 (caves widen noticeably + twist into caverns deep down).
-    // ponytail: 1.5 slope factor tuned manually; matches "deep cavern feel".
-    let caveDepthMult = 1.0 + yClampedGradient(worldY,
-        SLOPE_LOWER_FROM_Y, SLOPE_LOWER_TO_Y, SLOPE_LOWER_FROM_V, SLOPE_LOWER_TO_V) * 1.5;
-
-    // tectonic: slopeUpper — fade density field to 0 near ceiling so terrain
-    // terminates smoothly without a hard stop. multiplies final density.
-    let ceilingFade = yClampedGradient(worldY,
-        SLOPE_UPPER_FROM_Y, SLOPE_UPPER_TO_Y, SLOPE_UPPER_FROM_V, SLOPE_UPPER_TO_V);
+    // bug_hunt_26: caveDepthMult + ceilingFade moved INSIDE the ly loop below
+    // — they depend on worldY (per-voxel Y), which is only bound inside the
+    // loop body. Earlier draft declared them outside the loop, referencing
+    // worldY before its let-binding (compile error: unresolved value 'worldY').
 
     for (var ly: u32 = 0u; ly < CHUNK_DIM; ly = ly + 1u) {
         let wpos = worldBase + vec3<i32>(i32(lx), i32(ly), i32(lz)) * vec3<i32>(worldScale);
@@ -252,6 +244,9 @@ fn main(
             caveBias = (caveNoise - CAVE_THRESH) * -CAVE_STRENGTH * (1.0 / (1.0 - CAVE_THRESH));
         }
         // tectonic: scale cave carve by depth multiplier (deeper = wider caves).
+        // bug_hunt_26: caveDepthMult computed inside loop — worldY is per-voxel.
+        let caveDepthMult = 1.0 + yClampedGradient(worldY,
+            SLOPE_LOWER_FROM_Y, SLOPE_LOWER_TO_Y, SLOPE_LOWER_FROM_V, SLOPE_LOWER_TO_V) * 1.5;
         caveBias = caveBias * caveDepthMult;
 
         // Deep floor: ramps density UP as worldY plunges below DEEP_FLOOR_Y.
@@ -259,6 +254,11 @@ fn main(
 
         // Surface gradient: positive below surface, negative above.
         let surfaceBias = (f32(surfaceHeight) - f32(worldY)) * DENSITY_VERT_SLOPE;
+
+        // tectonic: slopeUpper — fade density field to 0 near ceiling so
+        // terrain terminates smoothly without a hard stop. Per-voxel.
+        let ceilingFade = yClampedGradient(worldY,
+            SLOPE_UPPER_FROM_Y, SLOPE_UPPER_TO_Y, SLOPE_UPPER_FROM_V, SLOPE_UPPER_TO_V);
 
         // tectonic: density = surface + cave (with depth scaling) + deep_floor
         //                       + river_carve; whole field fades to 0 at ceiling.

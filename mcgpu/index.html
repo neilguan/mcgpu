@@ -22,11 +22,14 @@
                    overflow: hidden; border: 1px solid #555; }
     #loader .fill { height: 100%; background: #6c9; transition: width 0.2s; }
     #loader .status { font-size: 12px; color: #999; }
-    /* MC-vanilla crosshair. mix-blend-mode: difference flips pixel color so the
-       plus is visible on any backdrop (white on black, black on white). No JS. */
+    /* MC-vanilla crosshair. bug_hunt_25: was mix-blend-mode: difference —
+       doesn't composite against WebGPU canvas (separate GPU compositor layer).
+       Crosshair invisible while window focused (canvas covers it), visible
+       only unfocused (DOM overlay redraws). Solid white + drop-shadow for
+       contrast on any backdrop. */
     #crosshair { position: fixed; left: 50%; top: 50%; width: 22px; height: 22px;
                  margin: -11px 0 0 -11px; pointer-events: none;
-                 mix-blend-mode: difference; }
+                 filter: drop-shadow(0 0 1px #000); }
     #crosshair::before, #crosshair::after { content: ''; position: absolute;
                  background: #fff; }
     #crosshair::before { left: 3px; right: 3px; top: 10px; height: 2px; }
