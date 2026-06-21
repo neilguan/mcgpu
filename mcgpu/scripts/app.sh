@@ -33,6 +33,5 @@ trap 'kill $VITE_PID 2>/dev/null' EXIT
     --no-first-run \
     --disable-extensions \
     --disable-pinch \
-    --overscroll-history-navigation=0 \
-    --auto-open-devtools-for-tabs
+    --overscroll-history-navigation=0
 

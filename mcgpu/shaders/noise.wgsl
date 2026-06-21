@@ -5,24 +5,60 @@
 //
 // go-crazy feature #1: 3D simplex + ridged fbm + domain-warp noise.
 
+// bug_hunt_28: hash3 had weak mixing. Three componentwise xor-shifts and a
+// final `p.x ^ p.y*1973u ^ p.z*9277u` left visible period at noise lattice
+// cell boundaries (chunks at world positions divisible by noise period
+// showed identical terrain). Replaced with PCG-style hash: mix all 3
+// components into a single u32 early, then run PCGHash32 for full avalanche.
 fn hash3(p_in: vec3<u32>) -> u32 {
-    var p = p_in;
-    p = ((p >> vec3<u32>(16u)) ^ p) * vec3<u32>(0x45d9f3bu);
-    p = ((p >> vec3<u32>(16u)) ^ p) * vec3<u32>(0x45d9f3bu);
-    p = (p >> vec3<u32>(16u)) ^ p;
-    return p.x ^ (p.y * 1973u) ^ (p.z * 9277u);
+    // Mix each axis with distinct prime, rotate-fold so (x,0,0) ≠ nearby values.
+    var x = p_in.x * 374761393u;
+    var y = p_in.y * 668265263u;
+    var z = p_in.z * 2147483647u;
+    let yr = (y << 17u) | (y >> 15u);
+    let zr = (z << 11u) | (z >> 21u);
+    var h = x ^ yr ^ zr;
+    // PCG output function: xor-shift-mul-xor for full avalanche.
+    h = h ^ (h >> 16u);
+    h = h * 2246822519u;
+    h = h ^ (h >> 13u);
+    h = h * 3266489917u;
+    h = h ^ (h >> 16u);
+    return h;
 }
 
 fn hash01(p: vec3<u32>) -> f32 {
     return f32(hash3(p) & 0x00ffffffu) / 16777215.0;
 }
 
+// bug_hunt_28: replaced 6 axis-aligned gradients with Perlin's canonical
+// 16-direction gradient table (12 cube-edge midpoints + 4 duplicates so
+// `h & 15u` maps uniformly). Old 6-grad set + h&15 produced axis-aligned
+// bias visible as repeating lattice pattern on 2D slices (Y=0).
+// Constants verified by tools/verify_noise_table.py (AGENTS.md mandate).
+const GRAD3_PERLIN : array<vec3<f32>, 16> = array<vec3<f32>, 16>(
+    vec3<f32>( 1.0,  1.0,  0.0),
+    vec3<f32>(-1.0,  1.0,  0.0),
+    vec3<f32>( 1.0, -1.0,  0.0),
+    vec3<f32>(-1.0, -1.0,  0.0),
+    vec3<f32>( 1.0,  0.0,  1.0),
+    vec3<f32>(-1.0,  0.0,  1.0),
+    vec3<f32>( 1.0,  0.0, -1.0),
+    vec3<f32>(-1.0,  0.0, -1.0),
+    vec3<f32>( 0.0,  1.0,  1.0),
+    vec3<f32>( 0.0, -1.0,  1.0),
+    vec3<f32>( 0.0,  1.0, -1.0),
+    vec3<f32>( 0.0, -1.0, -1.0),
+    // 4 duplicates (Perlin canonical fill for `h & 15u` uniformity).
+    vec3<f32>( 1.0,  1.0,  0.0),
+    vec3<f32>(-1.0,  1.0,  0.0),
+    vec3<f32>( 0.0, -1.0,  1.0),
+    vec3<f32>( 0.0, -1.0, -1.0),
+);
+
 fn grad3(i: vec3<u32>) -> vec3<f32> {
     let h = hash3(i) & 15u;
-    let f = f32(h & 1u) * 2.0 - 1.0;
-    if (h < 4u)        { return vec3<f32>(f, 0.0, 0.0); }
-    else if (h < 8u)   { return vec3<f32>(0.0, f, 0.0); }
-    else               { return vec3<f32>(0.0, 0.0, f); }
+    return GRAD3_PERLIN[h];
 }
 
 fn fade(t: f32) -> f32 {
