@@ -1,0 +1,483 @@
+// src/engine.ts
+// Frame loop. Per frame: allocate near chunks, build job lists, dispatch
+// gen -> mesh -> finalize compute passes, then render pass with drawIndirect.
+//
+// Sequence mirrors old impl's dispatch order (gen_writes_voxels -> mesh_reads
+// voxels -> finalize_reads_verts -> render via draw_indirect).
+import * as W from './world';
+import * as C from './camera';
+import * as CM from './chunk_manager';
+import * as G from './gpu';
+
+export const RENDER_RADIUS = 8;        // tier 0 cube radius around player (chunks)
+export const GEN_FLAGS_DEFAULT =
+    W.GEN_FLAG_USE_SIMPLEX | W.GEN_FLAG_TEMPHUMID_BIO | W.GEN_FLAG_WORM_CAVES;
+export const REACH = 6.0;  // block interaction distance (world units)
+
+// Perf counters, updated each frame. CPU-side only via performance.now() —
+// captures CPU encode/submit time, not GPU execution time (for that, use
+// GPU timestamp queries; deferred — requires 'timestamp-query' feature).
+export interface PerfCounters {
+    cpuFrameUs: number;      // total renderFrame() wall time
+    allocUs: number;        // maybeAllocateNearbyChunks
+    jobListUs: number;      // buildJobList × 3 + active
+    uploadUs: number;       // writeBuffer (chunk table + job lists + dirty voxels)
+    bindGroupUs: number;    // createBindGroup × 3 (the per-frame BG rebuild)
+    uboUs: number;          // writeFrameUbo
+    encodeUs: number;       // command encoder (passes + drawIndirect calls)
+    submitUs: number;       // device.queue.submit
+    genChunks: number;      // chunks dispatched to gen pass this frame
+    meshChunks: number;     // chunks dispatched to mesh pass
+    activeChunks: number;   // chunks in active list (finalize + draw)
+    drawCalls: number;      // drawIndirect calls issued
+    drawVerts: number;      // sum of verts in active chunks (cap = MAX_VERTS_PER_CHUNK × N)
+}
+
+function emptyPerf(): PerfCounters {
+    return {
+        cpuFrameUs: 0, allocUs: 0, jobListUs: 0, uploadUs: 0,
+        bindGroupUs: 0, uboUs: 0, encodeUs: 0, submitUs: 0,
+        genChunks: 0, meshChunks: 0, activeChunks: 0,
+        drawCalls: 0, drawVerts: 0,
+    };
+}
+
+export class Engine {
+    gpu: G.GpuResources;
+    cm: CM.ChunkManager;
+    camera: C.Camera;
+    input: C.InputState;
+    frameCounter = 0;
+    depthTexture: GPUTexture | null = null;
+    lastPlayerChunk: [number, number, number] = [0xFFFF, 0xFFFF, 0xFFFF];
+    // CPU voxel mirror, populated lazily via GPU readback. Sparse: only chunks
+    // touched by the player (or read by raycast) get mirrored. ponytail: keeps
+    // memory + bandwidth low; full 32MB readback would tank perf.
+    cpuVoxels: Map<number, Uint8Array> = new Map();
+    pendingReadback: number | null = null;  // single in-flight readback handle
+    dirtyVoxels: Map<number, Uint8Array> = new Map();  // pending GPU voxel writes
+    // Perf counters — accessible from main.ts for F3 overlay.
+    perf: PerfCounters = emptyPerf();
+
+    constructor(gpu: G.GpuResources, camera: C.Camera) {
+        this.gpu = gpu;
+        this.cm = new CM.ChunkManager();
+        this.camera = camera;
+        this.input = C.emptyInputState();
+    }
+
+    // Schedule a single-chunk readback. ponytail: at most one in flight to
+    // avoid flooding the queue with mapAsync requests. Caller retried next frame.
+    scheduleReadback(handle: number): void {
+        if (this.pendingReadback !== null) return;
+        if (this.cpuVoxels.has(handle)) return;
+        this.pendingReadback = handle;
+        const dev = this.gpu.device;
+        const staging = dev.createBuffer({
+            size: W.CHUNK_VOL,  // 4096 bytes
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        });
+        const enc = dev.createCommandEncoder();
+        enc.copyBufferToBuffer(
+            this.gpu.voxelArena, handle * W.CHUNK_VOL * 1,  // 1 byte per voxel
+            staging, 0,
+            W.CHUNK_VOL,
+        );
+        dev.queue.submit([enc.finish()]);
+        staging.mapAsync(GPUMapMode.READ).then(() => {
+            const view = staging.getMappedRange(0, W.CHUNK_VOL);
+            const copy = new Uint8Array(view.slice(0));  // detach from staging buffer
+            staging.unmap();
+            staging.destroy();
+            this.cpuVoxels.set(handle, copy);
+            this.pendingReadback = null;
+        }).catch(() => { this.pendingReadback = null; });
+    }
+
+    // Returns chunk handle if data is ready, else null (schedules readback).
+    ensureCpuVoxels(handle: number): Uint8Array | null {
+        const v = this.cpuVoxels.get(handle);
+        if (v) return v;
+        this.scheduleReadback(handle);
+        return null;
+    }
+
+    // Mark chunk dirty + queue voxel slice write to GPU. Called by break/place.
+    private writeVoxelChunk(handle: number): void {
+        const vox = this.cpuVoxels.get(handle);
+        if (!vox) return;
+        this.dirtyVoxels.set(handle, vox);
+        this.cm.markDirty(handle);
+    }
+
+    // Allocate chunks within RENDER_RADIUS of the player's current chunk.
+    maybeAllocateNearbyChunks(): void {
+        const playerChunk: [number, number, number] = [
+            W.worldToChunk(this.camera.pos[0]),
+            W.worldToChunk(this.camera.pos[1]),
+            W.worldToChunk(this.camera.pos[2]),
+        ];
+        if (playerChunk[0] === this.lastPlayerChunk[0]
+            && playerChunk[1] === this.lastPlayerChunk[1]
+            && playerChunk[2] === this.lastPlayerChunk[2]) {
+            return;
+        }
+        this.lastPlayerChunk = playerChunk;
+        const r = RENDER_RADIUS;
+        for (let dz = -r; dz <= r; dz++) {
+            for (let dx = -r; dx <= r; dx++) {
+                for (let dy = -2; dy <= 2; dy++) {  // ponytail: only 5 vertical chunks near player; upgrade to full column once perf validated
+                    this.cm.allocate(
+                        { x: playerChunk[0] + dx, y: playerChunk[1] + dy, z: playerChunk[2] + dz },
+                        0,  // detailLevel 0 near player
+                        W.BIOME_PLAINS
+                    );
+                }
+            }
+        }
+    }
+
+    // Per-frame dispatch.
+    renderFrame(): void {
+        const { gpu, cm, camera } = this;
+        const device = gpu.device;
+        const t0 = performance.now();
+        const p = emptyPerf();
+
+        // 0. Allocate + upload chunk table once per chunk-table mutation.
+        let t = performance.now();
+        this.maybeAllocateNearbyChunks();
+        G.uploadChunkTable(gpu, cm);
+        p.allocUs = (performance.now() - t) * 1000;
+
+        // 1. Build job lists (state-filtered).
+        t = performance.now();
+        const genJobs = cm.buildJobList(W.CS_GENERATING);
+        const meshJobs = cm.buildJobList(W.CS_GENERATED)
+                          .handles.concat(cm.buildJobList(W.CS_DIRTY).handles);
+        const activeJobs = cm.buildActiveList();
+        p.jobListUs = (performance.now() - t) * 1000;
+        p.genChunks = genJobs.handles.length;
+        p.meshChunks = meshJobs.length;
+        p.activeChunks = activeJobs.handles.length;
+
+        // ponytail: per-frame diagnostic dump for first 10 frames. Disable via
+        // ?quiet in URL. Reveals where in gen->mesh->finalize->draw chain the
+        // pipeline stalls.
+        if (!new URLSearchParams(location.search).has('quiet')
+            && this.frameCounter < 10) {
+            let counts = [0, 0, 0, 0, 0, 0, 0];
+            for (const [_, h] of cm.coordToHandle) {
+                const s = cm.chunks[h * W.CHUNK_INFO_U32 + W.CI_OFFSET.state];
+                if (s < counts.length) counts[s]++;
+            }
+            console.log(
+                `[f${this.frameCounter}] alloc=${cm.coordToHandle.size} ` +
+                `gen=${genJobs.handles.length} mesh=${meshJobs.length} ` +
+                `active=${activeJobs.handles.length} ` +
+                `states[GEN,GENED,MESHED,DIRTY]=${counts[1]},${counts[2]},${counts[4]},${counts[5]}`);
+        }
+
+        t = performance.now();
+        device.queue.writeBuffer(gpu.jobListGen, 0, genJobs.ssbo as unknown as BufferSource);
+        device.queue.writeBuffer(gpu.jobListMesh, 0, new Uint32Array(meshJobs) as unknown as BufferSource);
+        device.queue.writeBuffer(gpu.jobListActive, 0, activeJobs.ssbo as unknown as BufferSource);
+
+        // 1b. Flush dirty CPU voxel writes back to GPU before mesh re-runs.
+        // ponytail: each dirty chunk's full 4096-byte slice is rewritten; fine-
+        // grained per-voxel writes would need 4-byte aligned offsets (WebGPU
+        // writeBuffer requirement). 4KB per edited chunk is negligible.
+        if (this.dirtyVoxels.size > 0) {
+            for (const [handle, vox] of this.dirtyVoxels) {
+                device.queue.writeBuffer(
+                    gpu.voxelArena,
+                    handle * W.CHUNK_VOL,
+                    vox as unknown as BufferSource,
+                );
+            }
+            this.dirtyVoxels.clear();
+        }
+        p.uploadUs = (performance.now() - t) * 1000;
+
+        // 2. Reset per-frame atomics: drawCount = 0; chunkVertexCounts = 0 for
+        //    chunks about to mesh.
+        G.zeroDrawCount(gpu);
+        for (const h of meshJobs) { G.zeroVertexCount(gpu, h); }
+
+        // 3. Build per-pass bind groups (binding 6 = job list buffer swap).
+        //    Compute BGs: no binding 12 (would conflict with binding 2 rw on
+        //    same buffer in same sync scope). Render pass uses gpu.bgRender
+        //    which has binding 12 read-only and no binding 2.
+        t = performance.now();
+        const bgGen = device.createBindGroup({
+            layout: gpu.bgLayout0,
+            entries: [
+                { binding: 0, resource: { buffer: gpu.voxelArena } },
+                { binding: 1, resource: { buffer: gpu.chunkTable } },
+                { binding: 2, resource: { buffer: gpu.vertexSSBO } },
+                { binding: 3, resource: { buffer: gpu.drawBuf } },
+                { binding: 4, resource: gpu.atlasSampler },
+                { binding: 5, resource: { buffer: gpu.blockTableSsbo } },
+                { binding: 6, resource: { buffer: gpu.jobListGen } },
+                { binding: 7, resource: { buffer: gpu.chunkVertexCounts } },
+                { binding: 11, resource: gpu.atlasTexture.createView() },
+            ],
+        });
+        const bgMesh = device.createBindGroup({
+            layout: gpu.bgLayout0,
+            entries: [
+                { binding: 0, resource: { buffer: gpu.voxelArena } },
+                { binding: 1, resource: { buffer: gpu.chunkTable } },
+                { binding: 2, resource: { buffer: gpu.vertexSSBO } },
+                { binding: 3, resource: { buffer: gpu.drawBuf } },
+                { binding: 4, resource: gpu.atlasSampler },
+                { binding: 5, resource: { buffer: gpu.blockTableSsbo } },
+                { binding: 6, resource: { buffer: gpu.jobListMesh } },
+                { binding: 7, resource: { buffer: gpu.chunkVertexCounts } },
+                { binding: 11, resource: gpu.atlasTexture.createView() },
+            ],
+        });
+        const bgActive = device.createBindGroup({
+            layout: gpu.bgLayout0,
+            entries: [
+                { binding: 0, resource: { buffer: gpu.voxelArena } },
+                { binding: 1, resource: { buffer: gpu.chunkTable } },
+                { binding: 2, resource: { buffer: gpu.vertexSSBO } },
+                { binding: 3, resource: { buffer: gpu.drawBuf } },
+                { binding: 4, resource: gpu.atlasSampler },
+                { binding: 5, resource: { buffer: gpu.blockTableSsbo } },
+                { binding: 6, resource: { buffer: gpu.jobListActive } },
+                { binding: 7, resource: { buffer: gpu.chunkVertexCounts } },
+                { binding: 11, resource: gpu.atlasTexture.createView() },
+            ],
+        });
+        p.bindGroupUs = (performance.now() - t) * 1000;
+
+        // 4. Frame UBO upload.
+        t = performance.now();
+        const fovy = (70 * Math.PI) / 180;
+        const canvas = gpu.context.canvas as HTMLCanvasElement;
+        const aspect = canvas.width / canvas.height;
+        const P = C.perspective(fovy, aspect, 0.1, 4000);
+        const V = camera.viewMatrix();
+        const viewProj = C.mat4Mul(P, V);
+        G.writeFrameUbo(
+            gpu, viewProj, viewProj,
+            camera.pos,
+            // ponytail: fixed sun direction (high noon-ish). Upgrade: day/night.
+            [0.4, 0.9, 0.2],
+            1.0,
+            [0.6, 0.7, 0.85],
+            this.frameCounter,
+            [0.1, 4000],
+            [canvas.width, canvas.height],
+            this.frameCounter,
+            this.lastPlayerChunk,
+            GEN_FLAGS_DEFAULT,
+        );
+        p.uboUs = (performance.now() - t) * 1000;
+
+        // 5. Build + submit command buffer.
+        t = performance.now();
+        const encoder = device.createCommandEncoder();
+
+        // GEN pass.
+        if (genJobs.handles.length > 0) {
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(gpu.genPipeline);
+            pass.setBindGroup(0, bgGen);
+            pass.setBindGroup(1, gpu.bindGroup1);
+            pass.dispatchWorkgroups(genJobs.handles.length);
+            pass.end();
+            // Mark state transitions for next frame (CPU tracks after GPU sync,
+            // but in this minimal impl we assume single-frame completion).
+            for (const h of genJobs.handles) cm.setState(h, W.CS_GENERATED);
+        }
+
+        // MESH pass (state GENERATED or DIRTY -> queued for mesh).
+        const meshSet = new Set<number>(meshJobs);
+        if (meshSet.size > 0) {
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(gpu.meshPipeline);
+            pass.setBindGroup(0, bgMesh);
+            pass.setBindGroup(1, gpu.bindGroup1);
+            pass.dispatchWorkgroups(meshSet.size);
+            pass.end();
+            // Mark meshed chunks. CS_GENERATED -> CS_MESHING -> CS_MESHED (post-pass).
+            for (const h of meshSet) cm.setState(h, W.CS_MESHED);
+        }
+
+        // FINALIZE pass — always dispatch over MAX_ACTIVE_CHUNKS workgroups.
+        // Each invocation checks one slot in chunkJobs (out-of-bounds handled internally).
+        {
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(gpu.finalizePipeline);
+            pass.setBindGroup(0, bgActive);
+            pass.setBindGroup(1, gpu.bindGroup1);
+            // ponytail: dispatch over MAX_ACTIVE_CHUNKS workgroups (64 invokers each).
+            // Acceptable since most invocations early-out (no chunk job in slot).
+            pass.dispatchWorkgroups(Math.ceil(W.MAX_ACTIVE_CHUNKS / 64));
+            pass.end();
+        }
+
+        // RENDER pass.
+        // Depth texture (re)create on size mismatch.
+        if (!this.depthTexture
+            || this.depthTexture.width !== canvas.width
+            || this.depthTexture.height !== canvas.height) {
+            this.depthTexture?.destroy();
+            this.depthTexture = device.createTexture({
+                size: [canvas.width, canvas.height],
+                format: 'depth24plus',
+                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            });
+        }
+        const renderPass = encoder.beginRenderPass({
+            colorAttachments: [{
+                view: gpu.context.getCurrentTexture().createView(),
+                clearValue: { r: 0.6, g: 0.7, b: 0.85, a: 1 },
+                loadOp: 'clear',
+                storeOp: 'store',
+            }],
+            depthStencilAttachment: {
+                view: this.depthTexture!.createView(),
+                depthClearValue: 1.0,
+                depthLoadOp: 'clear',
+                depthStoreOp: 'store',
+            },
+        });
+        renderPass.setPipeline(gpu.renderPipeline);
+        renderPass.setBindGroup(0, gpu.bgRender);
+        renderPass.setBindGroup(1, gpu.bindGroup1);
+        // ponytail: WebGPU core has no multiDrawIndirect / drawIndirectCount
+        // (Vulkan had vkCmdDrawIndirectCount). drawBuf layout: [drawCount:u32
+        // atomic, _pad0, _pad1, _pad2, cmds...]. drawIndirect(drawBuf, 0) would
+        // read header as DrawCmd{vertexCount=drawCount, instanceCount=0,...}
+        // → instanceCount=0 → draws nothing → black screen.
+        // Workaround: CPU knows active count (buildActiveList), step by
+        // DRAW_CMD_BYTES from cmds[0] (offset 16). Finalize.wgsl writes cmds
+        // in same order as activeJobs walk via atomicAdd cursor 0..N-1.
+        // Ceiling: N drawIndirect calls per frame (~hundreds). Upgrade path:
+        // request 'chromium-experimental-multi-draw' device feature when
+        // widely available.
+        const drawCmdHeader = 16;  // 4 u32: drawCount + 3 pad
+        p.drawCalls = activeJobs.handles.length;
+        // Approx total verts: each active chunk may have up to MAX_VERTS_PER_CHUNK
+        // verts. Actual count lives in drawBuf (GPU), would need readback. Use the
+        // capped budget as upper-bound indicator for F3 — good enough for spotting
+        // draw-call explosion vs vertex-bottleneck patterns.
+        p.drawVerts = activeJobs.handles.length * W.MAX_VERTS_PER_CHUNK;
+        for (let i = 0; i < activeJobs.handles.length; i++) {
+            renderPass.drawIndirect(gpu.drawBuf, drawCmdHeader + i * W.DRAW_CMD_BYTES);
+        }
+        renderPass.end();
+        p.encodeUs = (performance.now() - t) * 1000;
+
+        t = performance.now();
+        device.queue.submit([encoder.finish()]);
+        p.submitUs = (performance.now() - t) * 1000;
+        p.cpuFrameUs = (performance.now() - t0) * 1000;
+        this.perf = p;
+        this.frameCounter++;
+    }
+
+    // ---- Block interaction ----
+
+    // CPU-side raycast against cpuVoxels mirror. Returns hit chunk handle + local
+    // voxel, plus the air voxel immediately before (for placement). Returns null
+    // if no hit within REACH, or if any chunk along the ray lacks CPU voxels
+    // (caller should retry next frame after readback finishes).
+    raycastVoxel(): { hitHandle: number; hitLx: number; hitLy: number; hitLz: number;
+                      prevHandle: number; prevLx: number; prevLy: number; prevLz: number } | null {
+        const origin = this.camera.pos;
+        const dir = this.camera.forward();
+        // ponytail: closure captures `this` — needed because isSolid callback
+        // must read cpuVoxels + chunk manager state per voxel queried.
+        const self = this;
+        const hit = W.ddaRaycast(origin, dir, REACH, (wx, wy, wz) => {
+            const cx = W.worldToChunk(wx);
+            const cy = W.worldToChunk(wy);
+            const cz = W.worldToChunk(wz);
+            const h = self.cm.find({ x: cx, y: cy, z: cz });
+            if (h === null) return false;
+            const vox = self.cpuVoxels.get(h);
+            if (!vox) return false;  // no mirror yet; treat as air (raycast passes through)
+            const lx = W.worldToLocal(wx);
+            const ly = W.worldToLocal(wy);
+            const lz = W.worldToLocal(wz);
+            return vox[W.voxelIndex(lx, ly, lz)] !== W.BLOCK_AIR;
+        });
+        if (!hit) return null;
+        // Resolve prev voxel's chunk handle (could differ from hit chunk if hit
+        // is on a chunk boundary).
+        const pcx = W.worldToChunk(hit.prev.x);
+        const pcy = W.worldToChunk(hit.prev.y);
+        const pcz = W.worldToChunk(hit.prev.z);
+        const prevHandle = this.cm.find({ x: pcx, y: pcy, z: pcz });
+        if (prevHandle === null) return null;
+        const hitCx = W.worldToChunk(hit.hit.x);
+        const hitCy = W.worldToChunk(hit.hit.y);
+        const hitCz = W.worldToChunk(hit.hit.z);
+        const hitHandle = this.cm.find({ x: hitCx, y: hitCy, z: hitCz });
+        if (hitHandle === null) return null;
+        return {
+            hitHandle,
+            hitLx: W.worldToLocal(hit.hit.x),
+            hitLy: W.worldToLocal(hit.hit.y),
+            hitLz: W.worldToLocal(hit.hit.z),
+            prevHandle,
+            prevLx: W.worldToLocal(hit.prev.x),
+            prevLy: W.worldToLocal(hit.prev.y),
+            prevLz: W.worldToLocal(hit.prev.z),
+        };
+    }
+
+    // Break (mine) the block under the crosshair. Returns true if applied.
+    // Returns false if raycast missed, or if CPU mirror not yet populated for
+    // the target chunk (caller should retry next frame).
+    breakBlock(): boolean {
+        const hit = this.raycastVoxel();
+        if (!hit) return false;
+        const vox = this.ensureCpuVoxels(hit.hitHandle);
+        if (!vox) return false;
+        vox[W.voxelIndex(hit.hitLx, hit.hitLy, hit.hitLz)] = W.BLOCK_AIR;
+        this.writeVoxelChunk(hit.hitHandle);
+        // Neighbors may now have newly-exposed faces; mark them dirty too.
+        this.markChunkAndNeighborsDirty(hit.hitHandle);
+        return true;
+    }
+
+    // Place `blockId` at the air voxel just before the ray hit. Returns false
+    // if no hit, no air-prev slot, or mirror unavailable.
+    placeBlock(blockId: number): boolean {
+        const hit = this.raycastVoxel();
+        if (!hit) return false;
+        const vox = this.ensureCpuVoxels(hit.prevHandle);
+        if (!vox) return false;
+        // Don't overwrite existing solid (shouldn't happen since prev was an
+        // air voxel by DDA construction, but defensive).
+        const idx = W.voxelIndex(hit.prevLx, hit.prevLy, hit.prevLz);
+        if (vox[idx] !== W.BLOCK_AIR) return false;
+        vox[idx] = blockId;
+        this.writeVoxelChunk(hit.prevHandle);
+        this.markChunkAndNeighborsDirty(hit.prevHandle);
+        return true;
+    }
+
+    // Mark chunk + up to 6 axis neighbors dirty (face culling edge case).
+    private markChunkAndNeighborsDirty(handle: number): void {
+        this.cm.markDirty(handle);
+        const base = handle * W.CHUNK_INFO_U32;
+        const ns = [
+            this.cm.chunks[base + W.CI_OFFSET.neighbors_posX],
+            this.cm.chunks[base + W.CI_OFFSET.neighbors_negX],
+            this.cm.chunks[base + W.CI_OFFSET.neighbors_posY],
+            this.cm.chunks[base + W.CI_OFFSET.neighbors_negY],
+            this.cm.chunks[base + W.CI_OFFSET.neighbors_posZ],
+            this.cm.chunks[base + W.CI_OFFSET.neighbors_negZ],
+        ];
+        for (const n of ns) {
+            if (n !== W.NEIGHBOR_NONE) this.cm.markDirty(n);
+        }
+    }
+}

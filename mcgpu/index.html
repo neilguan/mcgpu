@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>mcgpu</title>
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #1a1a1a; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #status { position: absolute; top: 8px; left: 8px; color: #ddd; font: 14px monospace; }
+    #f3 { position: absolute; top: 8px; left: 8px; color: #fff; font: 12px monospace;
+          background: rgba(0,0,0,0.6); padding: 6px 8px; border-radius: 3px;
+          white-space: pre; pointer-events: none; }
+    #f3.hidden { display: none; }
+  </style>
+</head>
+<body>
+  <canvas id="gpu"></canvas>
+  <pre id="status"></pre>
+  <pre id="f3" class="hidden"></pre>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

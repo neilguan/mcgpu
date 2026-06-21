@@ -1,0 +1,198 @@
+// src/main.ts
+// Entry point. Wires canvas + WebGPU device + Engine + camera/input.
+import * as C from './camera';
+import * as G from './gpu';
+import * as W from './world';
+import { Engine } from './engine';
+
+const status = document.getElementById('status')!;
+const f3 = document.getElementById('f3')!;
+
+async function main() {
+    const canvas = document.getElementById('gpu') as HTMLCanvasElement;
+    // ponytail: fixed canvas size = window inner; no HiDPI handling yet.
+    // Ceiling: looks pixelated on ≥2x DPR displays. Upgrade: devicePixelRatio-aware sizing.
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+
+    let gpu: G.GpuResources;
+    try {
+        gpu = await G.initGpu(canvas);
+    } catch (e) {
+        status.textContent = `GPU init failed: ${e}`;
+        console.error(e);
+        return;
+    }
+
+    const camera = new C.Camera([0, 70, 0], 0, -0.3);
+    const engine = new Engine(gpu, camera);
+
+    // ---- Input ----
+    const keysDown = new Set<string>();
+    let mouseLocked = false;
+    let f3Visible = false;
+
+    // ponytail: click canvas → request pointer lock (browser requires user
+    // gesture; cannot auto-lock on page load). Esc unlocks. F also toggles.
+    canvas.addEventListener('click', () => {
+        if (!mouseLocked) canvas.requestPointerLock();
+    });
+
+    document.addEventListener('keydown', (e) => {
+        // Suppress browser shortcuts while pointer locked so Ctrl+W / Ctrl+D etc.
+        // don't close tab / bookmark / hijack the session.
+        if (mouseLocked && (e.ctrlKey || e.metaKey || e.altKey)) {
+            e.preventDefault();
+        }
+        keysDown.add(e.code);
+        if (e.code === 'KeyF') {
+            if (mouseLocked) document.exitPointerLock();
+            else canvas.requestPointerLock();
+        } else if (e.code === 'F3') {
+            // ponytail: F3 toggles debug overlay (MC-style). preventDefault so
+            // browser doesn't interpret native F3 (search/find-next).
+            e.preventDefault();
+            f3Visible = !f3Visible;
+            f3.classList.toggle('hidden', !f3Visible);
+        }
+    });
+    document.addEventListener('keyup', (e) => {
+        keysDown.delete(e.code);
+    });
+
+    document.addEventListener('pointerlockchange', () => {
+        mouseLocked = document.pointerLockElement === canvas;
+    });
+
+    document.addEventListener('mousemove', (e) => {
+        if (!mouseLocked) return;
+        camera.rotateBy(e.movementX, e.movementY);
+    });
+
+    // ---- Block interaction (mouse + hotbar) ----
+    // ponytail: 1-shot per click (no auto-repeat). Cooldown debounces clicks
+    // faster than 1 frame so a single click doesn't Queue 60 edits.
+    let hotbarSlot = 0;  // index into W.HOTBAR
+    let lastClickFrame = -1;
+
+    canvas.addEventListener('mousedown', (e) => {
+        if (!mouseLocked) return;
+        // ponytail: debounch by frame counter — same-frame repeats ignored.
+        if (engine.frameCounter === lastClickFrame) return;
+        lastClickFrame = engine.frameCounter;
+        if (e.button === 0) {
+            // Left click: break.
+            engine.breakBlock();
+        } else if (e.button === 2) {
+            // Right click: place current hotbar block.
+            engine.placeBlock(W.HOTBAR[hotbarSlot]);
+        }
+    });
+
+    // Right-click would open context menu; suppress while pointer locked.
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // Hotbar: number keys 1..N select slot. Handled in keydown above (this
+    // listener is only here for the hotbar; kept separate for clarity).
+    document.addEventListener('keydown', (e) => {
+        if (e.code.startsWith('Digit')) {
+            const n = parseInt(e.code.slice(5), 10);
+            if (n >= 1 && n <= W.HOTBAR.length) {
+                hotbarSlot = n - 1;
+            }
+        }
+    });
+
+    window.addEventListener('resize', () => {
+        canvas.width = Math.floor(window.innerWidth * dpr);
+        canvas.height = Math.floor(window.innerHeight * dpr);
+    });
+
+    function translateInput(): C.InputState {
+        return {
+            fwd:    keysDown.has('KeyW'),
+            back:   keysDown.has('KeyS'),
+            left:   keysDown.has('KeyA'),
+            right:  keysDown.has('KeyD'),
+            up:     keysDown.has('Space'),
+            down:   keysDown.has('ShiftLeft') || keysDown.has('ShiftRight'),
+            sprint: keysDown.has('ControlLeft') || keysDown.has('ControlRight'),
+        };
+    }
+
+    // Convert yaw to 8-point compass heading. yaw=0 → looking -Z = "North (-Z)";
+    // yaw=π/2 → looking +X = "East (+X)".
+    function compass(yaw: number): string {
+        // Normalize to [0, 2π).
+        const a = ((yaw % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+        const dirs = [
+            'N (-Z)', 'NE (-Z+X)', 'E (+X)', 'SE (+Z+X)',
+            'S (+Z)', 'SW (+Z-X)', 'W (-X)', 'NW (-Z-X)',
+        ];
+        const idx = Math.round(a / (Math.PI / 4)) & 7;
+        return dirs[idx];
+    }
+
+    // ---- Frame loop ----
+    let lastT = performance.now();
+    // FPS over rolling 1-second window.
+    const frameTimes: number[] = [];  // ms per frame, most recent last
+    let fps = 0;
+    function updateFps(now: number): void {
+        const dt = now - lastT;
+        frameTimes.push(dt);
+        // Trim entries older than 1000ms (sum from oldest until exceeding 1s).
+        let sum = 0;
+        let startIdx = 0;
+        for (let i = frameTimes.length - 1; i >= 0; i--) {
+            sum += frameTimes[i];
+            if (sum > 1000) { startIdx = i + 1; break; }
+        }
+        if (startIdx > 0) frameTimes.splice(0, startIdx);
+        if (frameTimes.length > 0) {
+            let total = 0;
+            for (const ft of frameTimes) total += ft;
+            fps = Math.round(1000 * frameTimes.length / total);
+        }
+    }
+
+    function loop(now: number): void {
+        const dt = Math.min(0.1, (now - lastT) / 1000);
+        updateFps(now);
+        lastT = now;
+        camera.step(translateInput(), dt);
+        engine.renderFrame();
+
+        if (f3Visible) {
+            const f = camera.forward();
+            const pc: [number, number, number] = [
+                W.worldToChunk(camera.pos[0]),
+                W.worldToChunk(camera.pos[1]),
+                W.worldToChunk(camera.pos[2]),
+            ];
+            const p = engine.perf;
+            const ms = (us: number) => (us / 1000).toFixed(2) + 'ms';
+            f3.textContent =
+                `mcgpu — f${engine.frameCounter}  ${fps} fps\n` +
+                `xyz: ${camera.pos[0].toFixed(2)} / ${camera.pos[1].toFixed(2)} / ${camera.pos[2].toFixed(2)}\n` +
+                `block: ${Math.floor(camera.pos[0])} / ${Math.floor(camera.pos[1])} / ${Math.floor(camera.pos[2])}\n` +
+                `chunk: ${pc[0]} / ${pc[1]} / ${pc[2]}\n` +
+                `facing: ${compass(camera.yaw)} (yaw ${(camera.yaw * 180 / Math.PI).toFixed(1)}°)\n` +
+                `pitch: ${(camera.pitch * 180 / Math.PI).toFixed(1)}°\n` +
+                `fwd: ${f[0].toFixed(3)} ${f[1].toFixed(3)} ${f[2].toFixed(3)}\n` +
+                `alloc: ${engine.cm.coordToHandle.size}  gen:${p.genChunks} mesh:${p.meshChunks} active:${p.activeChunks}\n` +
+                `draw: ${p.drawCalls} calls, ~${(p.drawVerts / 1000).toFixed(0)}k verts (cap)\n` +
+                `cpu: ${ms(p.cpuFrameUs)} (alloc ${ms(p.allocUs)} jobL ${ms(p.jobListUs)} up ${ms(p.uploadUs)} bg ${ms(p.bindGroupUs)} ubo ${ms(p.uboUs)} enc ${ms(p.encodeUs)} sub ${ms(p.submitUs)})\n` +
+                `hotbar[${hotbarSlot}]: ${W.HOTBAR[hotbarSlot]}`;
+        }
+
+        requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+}
+
+main().catch((e) => {
+    status.textContent = `Fatal: ${e}`;
+    console.error(e);
+});
