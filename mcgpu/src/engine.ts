@@ -127,14 +127,13 @@ export class Engine {
         const r = RENDER_RADIUS;
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
-                // ponytail: shift dy window down 1 chunk so chunks BELOW the
-                // surface get allocated (was -2..2 which only covered surface
-                // + air above). With surface mean ~44 and player at chunkY=4,
-                // -3..1 covers chunkY 1..5 = worldY 16..95.
-                // bug_hunt_11: previously only chunkY=2 (surface) was solid,
-                // chunkY=1 (deep stone) was unallocated → side-view showed a
-                // 5-block strip of grass+dirt+1stone then void beneath.
-                for (let dy = -3; dy <= 1; dy++) {
+                // ponytail: -5..1 allocates 7 vertical chunks = worldY
+                // -80..111 (covers deep caves + above-surface air + sea level).
+                // bug_hunt_11: was -2..2 (5 chunks) → only surface strip +
+                // void below. Density-function worldgen fills below-surface
+                // solid naturally so we need the chunks actually allocated.
+                // Total: 7 * 17 * 17 = 2023 chunks (under MAX_CHUNKS=2048).
+                for (let dy = -5; dy <= 1; dy++) {
                     this.cm.allocate(
                         { x: playerChunk[0] + dx, y: playerChunk[1] + dy, z: playerChunk[2] + dz },
                         0,  // detailLevel 0 near player
