@@ -7,6 +7,9 @@ import { Engine, TECTONIC_SURFACE_HEADROOM } from './engine';
 
 const status = document.getElementById('status')!;
 const f3 = document.getElementById('f3')!;
+const loader = document.getElementById('loader')!;
+const loaderFill = loader.querySelector('.fill') as HTMLElement;
+const loaderStatus = loader.querySelector('.status') as HTMLElement;
 
 async function main() {
     const canvas = document.getElementById('gpu') as HTMLCanvasElement;
@@ -41,9 +44,18 @@ async function main() {
         if (!mouseLocked) canvas.requestPointerLock();
     });
 
-    // No browser-shortcut interception — Ctrl+W/R/T etc. handled natively.
-    // (bug_hunt_14: keydown capture-phase guard fought with Ctrl=sprint;
-    // sprint moved to Shift, Ctrl combos now free.)
+    // Ctrl+W must do nothing — closing app = world loss, no save.
+    // bug_hunt_14: prior guard fought with Ctrl=sprint; sprint is now on
+    // Shift so Ctrl is free to be intercepted. Capture phase + cancelBubble
+    // hits Chrome's event chain at the earliest point.
+    window.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.code === 'KeyW') {
+            e.preventDefault();
+            e.stopPropagation();
+            e.cancelBubble = true;
+            return false;
+        }
+    }, { capture: true, passive: false });
 
     document.addEventListener('keydown', (e) => {
         keysDown.add(e.code);
@@ -171,22 +183,32 @@ async function main() {
         updateFps(now);
         lastT = now;
 
-        // Poll for spawn Y until chunks+mirror ready, then drop player.
-        // ponytail: simple polling each frame — findSpawnY returns null while
-        // cpuVoxels mirror is cold. Once it returns a real Y, snap player
-        // above surface + 1 block for safety margin.
-        if (!spawnResolved) {
-            const spawnY = engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
-            if (spawnY !== null) {
-                // +1 = stand on top block (eye at top-block Y + 1 = collision-free).
-                camera.pos = [camera.pos[0], spawnY + 1, camera.pos[2]];
-                spawnResolved = true;
-                console.log(`[spawn] resolved y=${spawnY + 1}`);
-            }
-        }
-
+        // Drive engine every frame — GPU chunk gen + mesh happens here even
+        // while loader is visible (player isn't controlling camera yet).
         camera.step(translateInput(), dt);
         engine.renderFrame();
+
+        if (!spawnResolved) {
+            // Update loader progress = % of nearby chunks meshed.
+            const target = engine.expectedChunkCount();
+            const meshed = engine.countState(W.CS_MESHED) + engine.countState(W.CS_DIRTY);
+            const pct = target > 0 ? Math.min(100, Math.floor((meshed / target) * 100)) : 0;
+            loaderFill.style.width = pct + '%';
+            loaderStatus.textContent =
+                `${meshed}/${target} chunks meshed · ${pct}%`;
+
+            // Only attempt spawn once all nearby chunks have meshed.
+            if (meshed >= target) {
+                const spawnY = engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
+                if (spawnY !== null) {
+                    // +1 = stand on top of highest block (eye at top-block Y + 1).
+                    camera.pos = [camera.pos[0], spawnY + 1, camera.pos[2]];
+                    spawnResolved = true;
+                    loader.classList.add('hidden');
+                    console.log(`[spawn] resolved y=${spawnY + 1}, ${meshed} chunks ready`);
+                }
+            }
+        }
 
         if (f3Visible) {
             const f = camera.forward();

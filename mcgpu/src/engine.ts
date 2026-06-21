@@ -117,6 +117,22 @@ export class Engine {
         this.cm.markDirty(handle);
     }
 
+    // Total chunks the engine wants allocated near the player for the spawn
+    // ring to be considered "ready". Used by the loader overlay.
+    expectedChunkCount(): number {
+        const r = RENDER_RADIUS;
+        return (2 * r + 1) * (2 * r + 1) * 7;  // 7 = dy -5..1
+    }
+
+    // Count chunks in a given state. Used for loader progress (meshed count).
+    countState(state: number): number {
+        let n = 0;
+        for (const [, h] of this.cm.coordToHandle) {
+            if (this.cm.chunks[h * W.CHUNK_INFO_U32 + W.CI_OFFSET.state] === state) n++;
+        }
+        return n;
+    }
+
     // Allocate chunks within RENDER_RADIUS of the player's current chunk.
     maybeAllocateNearbyChunks(): void {
         const playerChunk: [number, number, number] = [
@@ -586,13 +602,18 @@ export class Engine {
     // already-meshed chunks. Calls scheduleReadback which self-gates (1 in
     // flight at a time). Walks in a toroidal spiral so all chunks eventually
     // get mirrored after a bounded number of frames at any camera position.
-    prewarmVoxels(): void {        if (this.pendingReadback !== null) return;
+    prewarmVoxels(): void {
+        if (this.pendingReadback !== null) return;
         const cx = W.worldToChunk(this.camera.pos[0]);
-        const cy = W.worldToChunk(this.camera.pos[1]);
         const cz = W.worldToChunk(this.camera.pos[2]);
-        // Search a 7x5x7 box around camera (245 chunks); break on first hit
-        // lacking mirror. Ponytail: query coordToHandle directly since cm.find
-        // is O(1) Map lookup.
+        // bug_hunt_15: Y anchor must be the surface, not player Y. Player hovers
+        // at y=100 during spawn resolution (playerChunkY=6); chunks allocate
+        // at surfaceAnchorY=0 (chunkY 0..-5..2). Prewarm searched player-y ring
+        // and found nothing → mirror stayed cold → findSpawnY returned null
+        // forever → loader stuck at 100%.
+        const cy = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
+        // Search a 7x5x7 box around surface anchor (245 chunks); break on
+        // first hit lacking mirror.
         for (let r = 0; r <= 3; r++) {
             for (let dy = -r; dy <= r; dy++) {
                 for (let dx = -r; dx <= r; dx++) {
@@ -601,9 +622,6 @@ export class Engine {
                         const h = this.cm.find({ x: cx + dx, y: cy + dy, z: cz + dz });
                         if (h === null) continue;
                         if (this.cpuVoxels.has(h)) continue;
-                        // Skip chunks that haven't finished meshing yet — their
-                        // voxel data on GPU isn't final (gen pass may still be
-                        // in-flight this frame). Wait one extra frame.
                         const st = this.cm.getState(h);
                         if (st !== W.CS_MESHED && st !== W.CS_DIRTY) continue;
                         this.scheduleReadback(h);
@@ -613,7 +631,6 @@ export class Engine {
             }
         }
     }
-
     // Find highest solid block Y in a small area around (worldX, worldZ).
     // Scans cpuVoxels mirror for chunks within RADIUS chunks of (cx, cz).
     // Returns null if any chunk in the scan area lacks a cpuVoxels mirror
