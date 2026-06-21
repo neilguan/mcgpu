@@ -235,27 +235,6 @@ export class Engine {
         for (const c of toFree) {
             this.cm.free(c);
         }
-        // bug_hunt_41: post-evict scan — verify free() actually removed chunks.
-        // Any survivors indicate free() is being silently skipped (e.g. handle
-        // not in coordToHandle but state still MESHED on CPU side).
-        if (toFree.length > 0 && !new URLSearchParams(location.search).has('quiet')) {
-            let survivors = 0;
-            let sampleSurvivor = '';
-            for (const [key] of this.cm.coordToHandle) {
-                const [cx, cy, cz] = key.split(',').map(Number);
-                const dx = Math.abs(cx - playerChunk[0]);
-                const dz = Math.abs(cz - playerChunk[2]);
-                const dy = Math.abs(cy - anchorY);
-                if (dx > evictR || dz > evictR || dy > evictR) {
-                    survivors++;
-                    if (sampleSurvivor === '') sampleSurvivor = key;
-                }
-            }
-            if (survivors > 0) {
-                console.warn(
-                    `[chunk-debug] ${survivors} chunks survived free() (sample: ${sampleSurvivor})`);
-            }
-        }
         // Drop cpuVoxels for freed chunks (copy keys to avoid mutate-during-iter)
         const liveChunks = new Set<number>();
         for (const h of this.cm.coordToHandle.values()) liveChunks.add(h);
@@ -335,32 +314,6 @@ export class Engine {
         p.genChunks = genJobs.handles.length;
         p.meshChunks = meshJobs.length;
         p.activeChunks = activeJobs.handles.length;
-
-        // bug_hunt_41: activeJobs should track MESHED chunks within evictR
-        // (max ~2873). If activeJobs > 2 * evictR allocation, chunks are
-        // surviving free() or being kept in MESHED state past evictR.
-        if (!new URLSearchParams(location.search).has('quiet')
-            && this.frameCounter % 30 === 0) {
-            const pcx = W.worldToChunk(this.camera.pos[0]);
-            const pcy = W.worldToChunk(this.camera.pos[1]);
-            const pcz = W.worldToChunk(this.camera.pos[2]);
-            let outOfRange = 0;
-            let oorSample = '';
-            for (const h of activeJobs.handles) {
-                const [cx, cy, cz] = cm.getCoord(h);
-                if (Math.abs(cx - pcx) > RENDER_RADIUS
-                    || Math.abs(cy - pcy) > RENDER_RADIUS
-                    || Math.abs(cz - pcz) > RENDER_RADIUS) {
-                    outOfRange++;
-                    if (oorSample === '') oorSample = `${cx},${cy},${cz}`;
-                }
-            }
-            if (outOfRange > 0) {
-                console.warn(
-                    `[active-debug] active=${activeJobs.handles.length} ` +
-                    `outOfRange=${outOfRange} (sample: ${oorSample})`);
-            }
-        }
 
         // ponytail: per-frame diagnostic dump for first 10 frames. Disable via
         // ?quiet in URL. Reveals where in gen->mesh->finalize->draw chain the
