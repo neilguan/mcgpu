@@ -20,7 +20,7 @@
 //   (raising vanilla ceiling 320→640), surfaced via CubicChunks infinite depth.
 
 // ---- tectonic 6-source table (verify_tectonic_sources.py output) ----
-const TECTONIC_BASE_SURFACE : i32 = 64;
+const TECTONIC_BASE_SURFACE : i32 = 0;
 const TECTONIC_SEA_LEVEL    : i32 = 62;
 const TECTONIC_HEIGHT_MIN   : i32 = -512;
 const TECTONIC_HEIGHT_MAX   : i32 = 640;

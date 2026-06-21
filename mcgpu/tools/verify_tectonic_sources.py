@@ -68,11 +68,12 @@ SOURCES: list[Source] = [
 
 # Height limit modifier — borrowed from SetHeightLimitsModifier.
 # Vanilla MC max-y = 320, Tectonic stretches to 640. Our BASE_SURFACE sits
-# around y=64; tectonic peak MOUNT_MULT=80 + RIDGE_MULT=70 can push surface
-# to ~64 + 32 + 14 + 6 + 70 + (-26) + 80 = 240, still under the 320 vanilla
-# ceiling but well above the prior ~144 cap (old CONT_MULT=32 + ELEV_MULT=16
-# + MOUNT_MULT=80 maxed out at ~64+32+16+80=192).
-BASE_SURFACE = 64
+# well below player spawn y=70 so the player looks DOWN at terrain (visualize
+# tectonic_surface.py confirms surface mean ≈ BASE + 44 in practice:
+# noise3/ridgedFbm/domainWarp production ~ +44 typical when all 6 sources sum.
+# With BASE=0, mean surface ≈ 44 → player at y=70 stands above most terrain,
+# sees hills rising toward them. Floor stays well above HEIGHT_LIMIT_MIN.
+BASE_SURFACE = 0
 SEA_LEVEL = 62
 HEIGHT_LIMIT_MIN_Y = -512  # CubicChunks infinite depth instead of vanilla -64
 HEIGHT_LIMIT_MAX_Y = 640   # tectonic-style raised ceiling (was 320 vanilla)
