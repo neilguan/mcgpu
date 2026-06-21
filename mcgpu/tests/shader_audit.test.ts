@@ -199,15 +199,13 @@ describe('WGSL source invariants', () => {
         expect(src).toContain('tectonicInvert(simplex3(pValley))');
     });
 
-    it('gen.wgsl: tectonic terrain shaping present (rivers, erosion, caves)', () => {
-        // dc2a338 added tectonic terrain shaping (yClampedGradient, erosion,
-        // rivers, cave depth multiplier). Density function itself was reverted
-        // (bug_hunt_36: caused flat-at-y63 symptom); these tectonic primitives
-        // remain in gen.wgsl + are reused by the post-hoc cave/river carve.
+    it('gen.wgsl: tectonic terrain shaping present (rivers, erosion)', () => {
+        // bug_hunt_36: density function reverted; cave depth multiplier went
+        // with it (it depended on density's caveBias pipeline). Rivers +
+        // erosion remain (post-hoc carve in heightmap path).
         const src = readShader('gen.wgsl');
         expect(src).toContain('surfaceHeight = erodeSurface(colPos, surfaceHeight)');
         expect(src).toContain('riverCarve = carveRiver(');
-        expect(src).toContain('caveDepthMult = 1.0 + yClampedGradient(worldY');
     });
 
     it('gen.wgsl: legacy worm-tunnel block fully removed', () => {

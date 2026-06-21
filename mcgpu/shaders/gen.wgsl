@@ -202,74 +202,21 @@ fn main(
         biomeId = biomeFromTempHumid(chunkCoord.x, chunkCoord.z);
     }
 
-<<<<<<< HEAD
-=======
-    // tectonic: 3D density function (sloped_cheese port). Solid voxel iff
-    // density > 0. Replaces the old heightmap+cave-threshold approach which
-    // produced thin 5-block crusts ("floating islands" feel). Now solid fills
-    // naturally below surface all the way down to deep-floor ramp.
-    //
-    // density = (surfaceHeight - worldY)             // surface gradient
-    //         + cave_carve(worldPos)                 // negative: carves tunnels
-    //         + deep_floor_ramp(worldY)              // positive: solidifies deep
-    //         + river_carve(worldXZ)                  // negative: carves rivers
-    //
-    // cave + river carves scale by SLOPE_LOWER (deeper = wider caves).
-    // Whole density fades to 0 near ceiling via SLOPE_UPPER — no hard cap.
-    // Above surface: density < 0 → air (or water if below sea level).
-    // Below surface: density > 0 → solid. Caves are local negative density
-    // regions poked through the solid volume → natural 3D tunnels.
-    const DENSITY_VERT_SLOPE : f32 = 1.0;
+    // tectonic terrain shaping primitives (alive; reused by post-hoc cave/river
+    // carve below). Density function itself reverted (bug_hunt_36: caused
+    // flat-at-y63 symptom at sea level where density = 0 exactly).
     const CAVE_STRENGTH      : f32 = 25.0;
     const CAVE_THRESH        : f32 = 0.62;
-    const DEEP_FLOOR_Y       : i32 = -200;
-    const DEEP_FLOOR_RAMP    : f32 = 2.0;
     const SEA_LEVEL          : i32 = TECTONIC_SEA_LEVEL;
 
     // tectonic: river carve — depends only on world XZ; compute once per column.
     let riverCarve = carveRiver(worldBase.x + i32(lx), worldBase.z + i32(lz));
 
-    // tectonic: slopeLower — cave density multiplier grows with depth.
-    // SLOPE_LOWER ramps 0→1 across y∈[-64, -48]; we add 1.0 baseline so caves
-    // keep their shallow strength above y=-64 (multiplier 1.0) and widen up
-    // to 2.5× at y≤-48 (caves widen noticeably + twist into caverns deep down).
-    // ponytail: 1.5 slope factor tuned manually; matches "deep cavern feel".
-    let caveDepthMult = 1.0 + yClampedGradient(worldY,
-        SLOPE_LOWER_FROM_Y, SLOPE_LOWER_TO_Y, SLOPE_LOWER_FROM_V, SLOPE_LOWER_TO_V) * 1.5;
-
-    // tectonic: slopeUpper — fade density field to 0 near ceiling so terrain
-    // terminates smoothly without a hard stop. multiplies final density.
-    let ceilingFade = yClampedGradient(worldY,
-        SLOPE_UPPER_FROM_Y, SLOPE_UPPER_TO_Y, SLOPE_UPPER_FROM_V, SLOPE_UPPER_TO_V);
-
->>>>>>> dc2a338 (feat(gen): tectonic terrain shaping + IHeightMap + 10-biome strata)
     for (var ly: u32 = 0u; ly < CHUNK_DIM; ly = ly + 1u) {
         let wpos = worldBase + vec3<i32>(i32(lx), i32(ly), i32(lz)) * vec3<i32>(worldScale);
         let worldY = wpos.y;
         let vIdx = slot * CHUNK_VOL + voxelIndex(vec3<u32>(lx, ly, lz));
 
-<<<<<<< HEAD
-=======
-        // 3D cave noise: ridgedFbm 3D in [0,1]. Carve band: noise > 0.62.
-        let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.015, 3);
-        var caveBias: f32 = 0.0;
-        if (caveNoise > CAVE_THRESH) {
-            caveBias = (caveNoise - CAVE_THRESH) * -CAVE_STRENGTH * (1.0 / (1.0 - CAVE_THRESH));
-        }
-        // tectonic: scale cave carve by depth multiplier (deeper = wider caves).
-        caveBias = caveBias * caveDepthMult;
-
-        // Deep floor: ramps density UP as worldY plunges below DEEP_FLOOR_Y.
-        let deepBoost = f32(max(0, DEEP_FLOOR_Y - worldY)) * DEEP_FLOOR_RAMP;
-
-        // Surface gradient: positive below surface, negative above.
-        let surfaceBias = (f32(surfaceHeight) - f32(worldY)) * DENSITY_VERT_SLOPE;
-
-        // tectonic: density = surface + cave (with depth scaling) + deep_floor
-        //                       + river_carve; whole field fades to 0 at ceiling.
-        let density = (surfaceBias + caveBias + deepBoost + riverCarve) * ceilingFade;
-
->>>>>>> dc2a338 (feat(gen): tectonic terrain shaping + IHeightMap + 10-biome strata)
         var blockId: u32 = BLOCK_AIR;
         if (worldY <= surfaceHeight) {
             blockId = dispatch_biome_block(biomeId, wpos, worldY, surfaceHeight);
