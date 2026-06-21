@@ -214,15 +214,13 @@ export class Engine {
         }
         this.lastPlayerChunk = playerChunk;
         const r = RENDER_RADIUS;
-        // Evict chunks outside the player's render radius.
-        // bug_hunt_12: arena cap MAX_CHUNKS=8192, but vertex SSBO + jobList
-        // buffers are sized to MAX_ACTIVE_CHUNKS = (2r+1)^2*17 = the render
-        // cube. Any hysteresis margin (evictR>r) makes the arena strictly
-        // larger than the cube during transitions → writeBuffer overflow
-        // (bug_hunt_18: evictR=r+2 left 1 stale X column while adding 1 new
-        // → 14*13*17=3094 > 2873 cap). Drop the margin; chunk-cross evict +
-        // re-alloc the outgoing/incoming column (289 chunks each) is cheap.
-        const evictR = r;
+        // bug_hunt_41: Y alloc range (-8..8 = 17) didn't match evictR (6).
+        // Chunks at dy=7,8 from anchor got allocated but outside evictR →
+        // 4 Y-slabs × 13² = 676 "stuck" chunks stayed MESHED + rendered.
+        // Fix: separate XZ evict radius (r=6) from Y evict radius (8, matching
+        // the alloc loop's dy range). Cube is 13×17×13 (taller for underground+sky).
+        const evictR_xz = r;
+        const evictR_y = 8;
         const anchorY = this.playerSpawned ? playerChunk[1] : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         const toFree: Array<{x: number; y: number; z: number}> = [];
         for (const [key] of this.cm.coordToHandle) {
@@ -230,12 +228,33 @@ export class Engine {
             const dx = Math.abs(cx - playerChunk[0]);
             const dz = Math.abs(cz - playerChunk[2]);
             const dy = Math.abs(cy - anchorY);
-            if (dx > evictR || dz > evictR || dy > evictR) {
+            if (dx > evictR_xz || dz > evictR_xz || dy > evictR_y) {
                 toFree.push({x: cx, y: cy, z: cz});
             }
         }
         for (const c of toFree) {
             this.cm.free(c);
+        }
+        // bug_hunt_41: post-evict scan — verify free() actually removed chunks.
+        // Any survivors indicate free() is being silently skipped (e.g. handle
+        // not in coordToHandle but state still MESHED on CPU side).
+        if (toFree.length > 0 && !new URLSearchParams(location.search).has('quiet')) {
+            let survivors = 0;
+            let sampleSurvivor = '';
+            for (const [key] of this.cm.coordToHandle) {
+                const [cx, cy, cz] = key.split(',').map(Number);
+                const dx = Math.abs(cx - playerChunk[0]);
+                const dz = Math.abs(cz - playerChunk[2]);
+                const dy = Math.abs(cy - anchorY);
+                if (dx > evictR || dz > evictR || dy > evictR) {
+                    survivors++;
+                    if (sampleSurvivor === '') sampleSurvivor = key;
+                }
+            }
+            if (survivors > 0) {
+                console.warn(
+                    `[chunk-debug] ${survivors} chunks survived free() (sample: ${sampleSurvivor})`);
+            }
         }
         // Drop cpuVoxels for freed chunks (copy keys to avoid mutate-during-iter)
         const liveChunks = new Set<number>();
@@ -316,6 +335,32 @@ export class Engine {
         p.genChunks = genJobs.handles.length;
         p.meshChunks = meshJobs.length;
         p.activeChunks = activeJobs.handles.length;
+
+        // bug_hunt_41: activeJobs should track MESHED chunks within evictR
+        // (max ~2873). If activeJobs > 2 * evictR allocation, chunks are
+        // surviving free() or being kept in MESHED state past evictR.
+        if (!new URLSearchParams(location.search).has('quiet')
+            && this.frameCounter % 30 === 0) {
+            const pcx = W.worldToChunk(this.camera.pos[0]);
+            const pcy = W.worldToChunk(this.camera.pos[1]);
+            const pcz = W.worldToChunk(this.camera.pos[2]);
+            let outOfRange = 0;
+            let oorSample = '';
+            for (const h of activeJobs.handles) {
+                const [cx, cy, cz] = cm.getCoord(h);
+                if (Math.abs(cx - pcx) > RENDER_RADIUS
+                    || Math.abs(cy - pcy) > RENDER_RADIUS
+                    || Math.abs(cz - pcz) > RENDER_RADIUS) {
+                    outOfRange++;
+                    if (oorSample === '') oorSample = `${cx},${cy},${cz}`;
+                }
+            }
+            if (outOfRange > 0) {
+                console.warn(
+                    `[active-debug] active=${activeJobs.handles.length} ` +
+                    `outOfRange=${outOfRange} (sample: ${oorSample})`);
+            }
+        }
 
         // ponytail: per-frame diagnostic dump for first 10 frames. Disable via
         // ?quiet in URL. Reveals where in gen->mesh->finalize->draw chain the
