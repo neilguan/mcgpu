@@ -41,7 +41,24 @@ export const BIOME_FOREST    = 1;
 export const BIOME_DESERT    = 2;
 export const BIOME_MOUNTAINS = 3;
 export const BIOME_OCEAN     = 4;
-export const BIOME_COUNT     = 5;
+// bug_hunt_22: expanded palette (savanna/taiga/snowy/beach/swamp) for
+// "good world generation" ask. Must mirror shaders/common.wgsl exactly.
+export const BIOME_SAVANNA   = 5;
+export const BIOME_TAIGA     = 6;
+export const BIOME_SNOWY     = 7;
+export const BIOME_BEACH     = 8;
+export const BIOME_SWAMP     = 9;
+export const BIOME_COUNT     = 10;
+
+// CC: IHeightMap borrow — per-chunk per-column topmost-non-transparent-Y.
+// Indexed by slot * 256 + (lz * 16 + lx). Stored value = worldY + 1024 (u32
+// non-negative encoding). HEIGHTMAP_SENTINEL = no solid in column at all.
+// bug_hunt_23: spawn resolution reads this SSBO (1KB/chunk) instead of
+// cpuVoxels mirror (16KB/chunk).
+export const COLUMN_HEIGHTMAP_PER_CHUNK = 256;  // 16*16 = (lx,lz) pairs
+export const COLUMN_HEIGHTMAP_BYTES = COLUMN_HEIGHTMAP_PER_CHUNK * 4;
+export const HEIGHTMAP_SENTINEL = 0xFFFFFFFF;
+export const HEIGHTMAP_Y_OFFSET = 1024;
 
 // Block ids (must match common.wgsl BLOCK_* and src/blocks.json)
 export const BLOCK_AIR     = 0;

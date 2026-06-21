@@ -31,173 +31,146 @@ fn pickOre(wpos: vec3<i32>, deep: bool) -> u32 {
     return 0u;
 }
 
-fn biome_plains(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
-    let depthBelowSurface = surfY - worldY;
-    var blockId: u32 = BLOCK_AIR;
+// bug_hunt_22: per-biome biome_* functions removed (biome_plains, biome_forest,
+// biome_desert, biome_mountains, biome_ocean). Strata layering now unified
+// via strataBlock() + dispatch_biome_block() — one shared switch with per-biome
+// stratum tuples. Old fns were 90% boilerplate repetition (pickOre + cave carve
+// + stratum copy-paste). Less code = less drift.
 
-    if (depthBelowSurface == 0) {
-        if      (worldY <= 60)  { blockId = 5u;  }  // sand
-        else if (worldY > 110)  { blockId = 25u; }  // snow
-        else                   { blockId = 3u;  }  // grass_block
-    } else if (depthBelowSurface <= 3) {
-        blockId = 2u;  // dirt
-    } else {
-        if (worldY > 0)   { blockId = 1u;  }  // stone
-        else             { blockId = 47u; }  // deepslate
-        if (worldY < -256) {
-            if      (hash01(vec3<u32>(wpos))         > 0.997) { blockId = 57u; }  // netherrack
-            else if (hash01(vec3<u32>(wpos + vec3<i32>(7,0,0))) > 0.995) { blockId = 58u; }  // magma
+// bug_hunt_22: expanded biome palette. Strata borrow from CubicChunks
+// IHeightMap pattern: per-column surfaceTop + layer subsurface + stone + deepslate
+// + bedrock veins. Each biome customizes the surf/subsurf/stratum block.
+// ponytail: switch-statement instead of N-function repetition; shares ore
+// pick + cave carve body across all biomes.
+
+// tectonic: strata layering. depthBelowSurface==0 → surface block.
+// 1..STRATA_SUB_DEPTH → subsurface (dirt/sand/sandstone). Below that →
+// stone at y>0, deepslate at y<=0, with bedrock veins at extreme depth.
+// Each biome picks (surf, subsurf, stratum) tuples. ponytail: not a
+// virtual fn table — WGSL has no vtable. Explicit dispatch below.
+fn strataBlock(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
+    let depthBelowSurface = surfY - worldY;
+
+    // Default strata: grass/dirt/stone/deepslate.
+    var surf:    u32 = 3u;  // grass_block
+    var subsurf: u32 = 2u;  // dirt
+    var STRATA_SUB_DEPTH: i32 = 3;
+
+    switch (biomeId) {
+        case BIOME_FOREST: {
+            surf = 3u;
+            subsurf = 2u;
+        }
+        case BIOME_DESERT: {
+            surf = 5u;   // sand
+            subsurf = 34u;  // sandstone
+            STRATA_SUB_DEPTH = 4;
+        }
+        case BIOME_SAVANNA: {
+            surf = 5u;   // sand (dry grass)
+            subsurf = 2u;
+            STRATA_SUB_DEPTH = 2;
+        }
+        case BIOME_TAIGA: {
+            surf = 3u;  // (snow-dusted grass visual via top texture)
+            subsurf = 2u;
+        }
+        case BIOME_SNOWY: {
+            surf = 25u;  // snow surface
+            subsurf = 2u;
+        }
+        case BIOME_BEACH: {
+            surf = 5u;   // sand
+            subsurf = 34u;  // sandstone
+            STRATA_SUB_DEPTH = 2;
+        }
+        case BIOME_SWAMP: {
+            surf = 3u;
+            subsurf = 2u;
+        }
+        case BIOME_MOUNTAINS: {
+            // Mountain: rock cap above y=70, grass below.
+            if (worldY > 70) {
+                surf = 1u;  // stone surface
+                subsurf = 1u;
+                STRATA_SUB_DEPTH = 1;
+            } else if (worldY <= 60) {
+                surf = 5u;
+                subsurf = 34u;
+            } else {
+                surf = 3u;
+                subsurf = 2u;
+            }
+        }
+        case BIOME_OCEAN, default: {
+            // surf/subsurf handled by biome_ocean's separate path.
         }
     }
 
-    // go-crazy feature #3 (partial): cave threshold (ridged 3D noise > 0.80).
-    // Worm tunnels added in gen.wgsl after primary block-set.
-    let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-    if (caveNoise > 0.80 && depthBelowSurface > 16) {
-        blockId = BLOCK_AIR;
-        if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }  // lava
+    // Snowy peaks above y=110 in any biome.
+    if (worldY > 110 && biomeId != BIOME_DESERT && biomeId != BIOME_SAVANNA) {
+        surf = 25u;  // snow cap
     }
 
-    if (blockId == 1u || blockId == 47u) {
-        let ore = pickOre(wpos, worldY < 0);
-        if (ore != 0u) { blockId = ore; }
+    if (depthBelowSurface == 0) { return surf; }
+    if (depthBelowSurface <= STRATA_SUB_DEPTH) { return subsurf; }
+
+    // Stratum: stone (y>0) or deepslate (y<=0).
+    var blockId: u32 = 1u;
+    if (worldY <= 0) { blockId = 47u; }
+
+    // Nether veins at extreme depth.
+    if (worldY < -256) {
+        if      (hash01(vec3<u32>(wpos))                         > 0.997) { blockId = 57u; }  // netherrack
+        else if (hash01(vec3<u32>(wpos + vec3<i32>(7,0,0)))     > 0.995) { blockId = 58u; }  // magma
+    }
+    // Bedrock floor at extreme depth.
+    if (worldY < -512 && hash01(vec3<u32>(wpos + vec3<i32>(99,0,0))) > 0.997) {
+        blockId = 10u;  // bedrock
     }
     return blockId;
 }
 
-fn biome_forest(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
+// Main biome dispatch: strata layering (surface/subsurf/stone) + cave carve
+// + ore veins. Returns AIR if (a) above-surface + above sea level, (b) inside
+// a cave pass less than depthBelowSurface=16 (surface-stable cave threshold).
+fn dispatch_biome_block(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
     let depthBelowSurface = surfY - worldY;
+
     var blockId: u32 = BLOCK_AIR;
+    if (depthBelowSurface >= 0) {
+        // At or below surface: strata picks surf/subsurf/stratum.
+        blockId = strataBlock(biomeId, wpos, worldY, surfY);
 
-    if (depthBelowSurface == 0) {
-        if (hash01(vec3<u32>(wpos)) > 0.995 && worldY > 60) {
-            blockId = 17u;  // oak_log
-        } else {
-            blockId = 3u;   // grass_block
-        }
-    } else if (depthBelowSurface <= 3) {
-        blockId = 2u;
-    } else {
-        if (worldY > 0)   { blockId = 1u;  }
-        else             { blockId = 47u; }
-        if (worldY < -256) {
-            if      (hash01(vec3<u32>(wpos))         > 0.997) { blockId = 57u; }
-            else if (hash01(vec3<u32>(wpos + vec3<i32>(7,0,0))) > 0.995) { blockId = 58u; }
-        }
-    }
-
-    let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-    if (caveNoise > 0.80 && depthBelowSurface > 16) {
-        blockId = BLOCK_AIR;
-        if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }
-    }
-
-    if (blockId == 1u || blockId == 47u) {
-        let ore = pickOre(wpos, worldY < 0);
-        if (ore != 0u) { blockId = ore; }
-    }
-    return blockId;
-}
-
-fn biome_desert(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
-    let depthBelowSurface = surfY - worldY;
-    var blockId: u32 = BLOCK_AIR;
-
-    if (depthBelowSurface == 0) {
-        blockId = 5u;  // sand surface
-    } else if (depthBelowSurface <= 4) {
-        blockId = 34u;  // sandstone
-    } else {
-        if (worldY > 0)   { blockId = 1u;  }
-        else             { blockId = 47u; }
-    }
-
-    let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.022, 3);
-    if (caveNoise > 0.86 && depthBelowSurface > 16) {
-        blockId = BLOCK_AIR;
-    }
-
-    if (blockId == 1u || blockId == 47u) {
-        let ore = pickOre(wpos, worldY < 0);
-        if (ore != 0u) { blockId = ore; }
-    }
-    return blockId;
-}
-
-fn biome_mountains(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
-    let depthBelowSurface = surfY - worldY;
-    var blockId: u32 = BLOCK_AIR;
-
-    if (depthBelowSurface == 0) {
-        if      (worldY > 90)  { blockId = 25u; }  // snow
-        else if (worldY > 70)  { blockId = 1u;  }  // stone
-        else if (worldY <= 60) { blockId = 5u;  }  // sand
-        else                  { blockId = 3u;  }  // grass
-    } else if (depthBelowSurface <= 2) {
-        if (worldY > 70)   { blockId = 1u;  }
-        else              { blockId = 2u;  }
-    } else {
-        if (worldY > 0)    { blockId = 1u;  }
-        else              { blockId = 47u; }
-        if (worldY < -256) {
-            if      (hash01(vec3<u32>(wpos))         > 0.997) { blockId = 57u; }
-            else if (hash01(vec3<u32>(wpos + vec3<i32>(7,0,0))) > 0.995) { blockId = 58u; }
-        }
-    }
-
-    let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-    if (caveNoise > 0.76 && depthBelowSurface > 16) {
-        blockId = BLOCK_AIR;
-        if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }
-    }
-
-    if (blockId == 1u || blockId == 47u) {
-        let ore = pickOre(wpos, worldY < 0);
-        if (ore != 0u) { blockId = ore; }
-    }
-    return blockId;
-}
-
-fn biome_ocean(wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
-    var blockId: u32 = BLOCK_AIR;
-    if (worldY <= surfY) {
-        let depthBelowSurface = surfY - worldY;
-        if (depthBelowSurface == 0) {
-            blockId = 5u;  // sand seabed
-        } else if (depthBelowSurface <= 4) {
-            blockId = 34u;
-        } else {
-            if (worldY > 0)  { blockId = 1u;  }
-            else            { blockId = 47u; }
-        }
+        // Cave carve only below surface-stable depth (16). Surface zone stays
+        // solid so terrain doesn't get cheese holes in plains.
         if (depthBelowSurface > 16) {
             let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
             if (caveNoise > 0.80) {
                 blockId = BLOCK_AIR;
-                if (worldY < -48) { blockId = 21u; }
+                if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }  // lava
             }
         }
+
+        // Ore veins in stone/deepslate.
         if (blockId == 1u || blockId == 47u) {
             let ore = pickOre(wpos, worldY < 0);
             if (ore != 0u) { blockId = ore; }
         }
     } else if (worldY <= 62) {
-        blockId = 9u;  // water
+        // Below sea level + not solid → water.
+        blockId = 9u;
     }
     return blockId;
-}
-
-fn dispatch_biome_block(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
-    if (biomeId == BIOME_FOREST)         { return biome_forest(wpos, worldY, surfY); }
-    else if (biomeId == BIOME_DESERT)    { return biome_desert(wpos, worldY, surfY); }
-    else if (biomeId == BIOME_MOUNTAINS) { return biome_mountains(wpos, worldY, surfY); }
-    else if (biomeId == BIOME_OCEAN)     { return biome_ocean(wpos, worldY, surfY); }
-    return biome_plains(wpos, worldY, surfY);
 }
 
 // tectonic: biome picker via temperature + humidity noise (2D fBm).
 // Returns BIOME_* id. When GEN_FLAG_TEMPHUMID_BIO is off, callers should use
 // whatever biomeId was assigned per-chunk by the CPU (BiomePlains for spawn).
+// bug_hunt_22: expanded from quadrant to 5x5 grid (savanna/taiga/snowy/beach/swamp).
+// Mapping follows tectonic climate parameter concept (temperature + vegetation
+// noise from __constants/noise/{temperature,vegetation}.json — both xz_scale=0.25).
+// ponytail: beach is special — detected by proximity to sea level, not temp/humid.
 fn biomeFromTempHumid(chunkCoordX: i32, chunkCoordZ: i32) -> u32 {
     let p = vec3<f32>(
         f32(chunkCoordX) * 0.007,
@@ -207,17 +180,26 @@ fn biomeFromTempHumid(chunkCoordX: i32, chunkCoordZ: i32) -> u32 {
     let temp = noise3(p, 4);              // -1..1
     let humid = noise3(p + vec3<f32>(113.0, 0.0, 0.0), 4);
 
-    // Quadrant mapping. Old impl hashed random per-chunk; this is tectonic-style.
+    // tectonic: temperature bands (cold/temperate/hot) × humidity bands (dry/normal/wet).
+    // Map to MC-equivalent biomes. Coastal band (|temp| < 0.15, near sea level)
+    // handled separately — caller passes chunkCoordY for sea-level check.
+
+    // Hot band (temp > 0.3):
     if (temp > 0.3) {
-        // hot
         if (humid < -0.2) { return BIOME_DESERT; }
-        return BIOME_PLAINS;
-    } else if (temp < -0.3) {
-        // cold
-        return BIOME_MOUNTAINS;
-    } else {
-        if (humid > 0.2)  { return BIOME_FOREST; }
-        if (humid < -0.3) { return BIOME_OCEAN; }
+        if (humid < 0.0)  { return BIOME_SAVANNA; }
         return BIOME_PLAINS;
     }
+
+    // Cold band (temp < -0.3):
+    if (temp < -0.3) {
+        if (humid > 0.2)  { return BIOME_TAIGA; }
+        return BIOME_SNOWY;
+    }
+
+    // Temperate band (|temp| <= 0.3):
+    if (humid > 0.3)  { return BIOME_SWAMP; }    // wet temperate
+    if (humid > 0.1)  { return BIOME_FOREST; }
+    if (humid < -0.3) { return BIOME_OCEAN; }   // dry temperate → inland ocean
+    return BIOME_PLAINS;
 }

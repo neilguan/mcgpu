@@ -40,6 +40,7 @@ export interface GpuResources {
     jobListMesh: GPUBuffer;
     jobListActive: GPUBuffer;
     chunkVertexCounts: GPUBuffer;
+    columnHeightmaps: GPUBuffer;  // bug_hunt_23: CC IHeightMap
     frameUbo: GPUBuffer;
     // Atlas
     atlasTexture: GPUTexture;
@@ -123,7 +124,14 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
 
     const chunkVertexCounts = device.createBuffer({
         size: W.MAX_CHUNKS * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+
+    // CC: IHeightMap SSBO. Per-chunk per-column topmost-non-air-Y.
+    // bug_hunt_23: COPY_SRC so host can copyBufferToBuffer for spawn readback.
+    const columnHeightmaps = device.createBuffer({
+        size: W.MAX_CHUNKS * W.COLUMN_HEIGHTMAP_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
 
     const frameUbo = device.createBuffer({
@@ -150,6 +158,9 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
             // For now layout declares a generic storage binding 6 slot.
             { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },                 // chunkJobs (swap per pass)
             { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },                            // chunkVertexCounts
+            // bug_hunt_23: CC IHeightMap SSBO. Written by gen.wgsl, read by
+            // engine.findSpawnYFromHeightmap() via copyBufferToBuffer readback.
+            { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },                            // columnHeightmaps (rw)
             { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },                     // atlasTexture
         ],
     });
@@ -188,6 +199,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
                 { binding: 5, resource: { buffer: blockTableSsbo } },
                 { binding: 6, resource: { buffer: jobListBuffer } },
                 { binding: 7, resource: { buffer: chunkVertexCounts } },
+                { binding: 9, resource: { buffer: columnHeightmaps } },
                 { binding: 11, resource: atlasTexture.createView() },
             ],
         });
@@ -280,7 +292,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     return {
         device, context, format,
         voxelArena, chunkTable, vertexSSBO, drawBuf, blockTableSsbo,
-        jobListGen, jobListMesh, jobListActive, chunkVertexCounts, frameUbo,
+        jobListGen, jobListMesh, jobListActive, chunkVertexCounts, columnHeightmaps, frameUbo,
         atlasTexture, atlasSampler,
     bgLayout0, bgLayout1,
     bindGroup0, bindGroup1, bgRender,
