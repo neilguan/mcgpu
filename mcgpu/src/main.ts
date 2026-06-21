@@ -3,7 +3,7 @@
 import * as C from './camera';
 import * as G from './gpu';
 import * as W from './world';
-import { Engine } from './engine';
+import { Engine, TECTONIC_SURFACE_HEADROOM } from './engine';
 
 const status = document.getElementById('status')!;
 const f3 = document.getElementById('f3')!;
@@ -25,7 +25,7 @@ async function main() {
         return;
     }
 
-    const camera = new C.Camera([0, 250, 0], 0, -0.3);  // start high, drop to surface
+    const camera = new C.Camera([0, TECTONIC_SURFACE_HEADROOM, 0], 0, -0.3);
     const engine = new Engine(gpu, camera);
 
     let spawnResolved = false;
@@ -41,17 +41,9 @@ async function main() {
         if (!mouseLocked) canvas.requestPointerLock();
     });
 
-    // Suppress accidental tab/window close shortcuts (Ctrl+W, Ctrl+T, etc.)
-    // that would destroy the in-memory world. DOES NOT intercept reload
-    // (Ctrl+R, F5) or Vite HMR — those are intentional dev aids.
-    window.addEventListener('keydown', (e) => {
-        if (e.ctrlKey || e.metaKey) {
-            if (e.code === 'KeyW' || e.code === 'KeyT' || e.code === 'KeyN') {
-                e.preventDefault();
-                e.stopPropagation();
-            }
-        }
-    }, { capture: true });
+    // No browser-shortcut interception — Ctrl+W/R/T etc. handled natively.
+    // (bug_hunt_14: keydown capture-phase guard fought with Ctrl=sprint;
+    // sprint moved to Shift, Ctrl combos now free.)
 
     document.addEventListener('keydown', (e) => {
         keysDown.add(e.code);
@@ -123,14 +115,18 @@ async function main() {
     });
 
     function translateInput(): C.InputState {
+        // ponytail: sprint on Shift (MC vanilla default), not Ctrl.
+        // bug_hunt_14: Ctrl+W protection (capture-phase preventDefault) fought
+        // with Ctrl=sprint modifier — Ctrl-then-W got blocked, W-then-Ctrl
+        // triggered sprint spuriously. Shift sprint frees Ctrl for dev aids.
         return {
             fwd:    keysDown.has('KeyW'),
             back:   keysDown.has('KeyS'),
             left:   keysDown.has('KeyA'),
             right:  keysDown.has('KeyD'),
             up:     keysDown.has('Space'),
-            down:   keysDown.has('ShiftLeft') || keysDown.has('ShiftRight'),
-            sprint: keysDown.has('ControlLeft') || keysDown.has('ControlRight'),
+            down:   keysDown.has('KeyZ'),  // Z instead of Shift (Shift = sprint now)
+            sprint: keysDown.has('ShiftLeft') || keysDown.has('ShiftRight'),
         };
     }
 
@@ -182,9 +178,10 @@ async function main() {
         if (!spawnResolved) {
             const spawnY = engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
             if (spawnY !== null) {
-                camera.pos = [camera.pos[0], spawnY + 2, camera.pos[2]];
+                // +1 = stand on top block (eye at top-block Y + 1 = collision-free).
+                camera.pos = [camera.pos[0], spawnY + 1, camera.pos[2]];
                 spawnResolved = true;
-                console.log(`[spawn] resolved y=${spawnY + 2}`);
+                console.log(`[spawn] resolved y=${spawnY + 1}`);
             }
         }
 

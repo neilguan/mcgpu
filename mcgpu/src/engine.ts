@@ -10,6 +10,12 @@ import * as CM from './chunk_manager';
 import * as G from './gpu';
 
 export const RENDER_RADIUS = 8;        // tier 0 cube radius around player (chunks)
+export const TECTONIC_BASE_SURFACE_WORLD = 0;  // mirror of gen.wgsl TECTONIC_BASE_SURFACE
+// Initial camera Y before spawn resolves. Must be above any terrain peak
+// (valleys ~14, mean ~44, peaks ~94) so density-function water/ground never
+// embeds the camera. findSpawnY scans chunks below this, snaps player to
+// (max block Y + 1) once cpuVoxels mirror warms.
+export const TECTONIC_SURFACE_HEADROOM = 100;
 export const GEN_FLAGS_DEFAULT =
     W.GEN_FLAG_USE_SIMPLEX | W.GEN_FLAG_TEMPHUMID_BIO | W.GEN_FLAG_WORM_CAVES;
 export const REACH = 6.0;  // block interaction distance (world units)
@@ -136,9 +142,12 @@ export class Engine {
         for (const [key] of this.cm.coordToHandle) {
             const [cx, cy, cz] = key.split(',').map(Number);
             const dx = Math.abs(cx - playerChunk[0]);
-            const dy = Math.abs(cy - playerChunk[1]);
             const dz = Math.abs(cz - playerChunk[2]);
-            if (dx > evictR || dy > evictR || dz > evictR) {
+            // Y eviction uses distance from a fixed surface anchor, not
+            // player Y — player may be flying high above surface during
+            // spawn resolution. Always keep chunks near surface (chunkY 2)
+            // allocated regardless of player Y.
+            if (dx > evictR || dz > evictR) {
                 toFree.push({x: cx, y: cy, z: cz});
             }
         }
@@ -157,17 +166,19 @@ export class Engine {
             if (!liveChunks.has(h)) this.dirtyVoxels.delete(h);
         }
 
+        // bug_hunt_13: Y allocation window must be anchored to surface, not
+        // player Y. Player may be at y=250 during spawn resolution — allocating
+        // dy relative to playerChunk.y=15 would only cover sky chunks (160..271),
+        // never the surface (chunkY 2, worldY 32). Anchor to a fixed surface
+        // chunk range so terrain generates regardless of player's current Y.
+        const surfaceAnchorY = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
-                // ponytail: -5..1 allocates 7 vertical chunks = worldY
-                // -80..111 (covers deep caves + above-surface air + sea level).
-                // bug_hunt_11: was -2..2 (5 chunks) → only surface strip +
-                // void below. Density-function worldgen fills below-surface
-                // solid naturally so we need the chunks actually allocated.
-                // Total: 7 * 17 * 17 = 2023 chunks (under MAX_CHUNKS=2048).
+                // ponytail: -5..1 allocates 7 vertical chunks anchored to
+                // surface = worldY -80..111 (deep caves + surface + air).
                 for (let dy = -5; dy <= 1; dy++) {
                     this.cm.allocate(
-                        { x: playerChunk[0] + dx, y: playerChunk[1] + dy, z: playerChunk[2] + dz },
+                        { x: playerChunk[0] + dx, y: surfaceAnchorY + dy, z: playerChunk[2] + dz },
                         0,  // detailLevel 0 near player
                         W.BIOME_PLAINS
                     );
@@ -611,14 +622,14 @@ export class Engine {
     findSpawnY(worldX: number, worldZ: number, radius: number = 2): number | null {
         const cx = W.worldToChunk(worldX);
         const cz = W.worldToChunk(worldZ);
+        // bug_hunt_13: anchor vertical scan to surface, not player Y (player
+        // hovers high during spawn resolution). Scan chunkY -5..2 from surface.
+        const surfaceAnchorY = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         let maxY: number | null = null;
         for (let dz = -radius; dz <= radius; dz++) {
             for (let dx = -radius; dx <= radius; dx++) {
-                // Find chunk handle for each XZ in this column stack — need
-                // the highest Y across all allocated vertical chunks here.
-                // Walk the column's cube handles (vertical stack).
                 for (let dy = -5; dy <= 2; dy++) {
-                    const h = this.cm.find({ x: cx + dx, y: dy, z: cz + dz });
+                    const h = this.cm.find({ x: cx + dx, y: surfaceAnchorY + dy, z: cz + dz });
                     if (h === null) continue;
                     const vox = this.cpuVoxels.get(h);
                     if (!vox) return null;  // mirror cold — retry next frame
