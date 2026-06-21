@@ -261,6 +261,9 @@ export class Engine {
         // Once grounded (playerSpawned=true), anchor follows player Y so the
         // player can freely ascend mountains / descend caves without hitting a
         // fixed ceiling (CubicChunks IColumn borrow — per-XZ vertical cube stack).
+        // bug_hunt_38: regression — line below used playerChunk[1] not
+        // surfaceAnchorY, causing alloc dy=-8..+8 around camera y=250 (chunks
+        // cy=7..23) → heightmap scan at cy=0..8 found 2 levels → spawn stuck.
         const surfaceAnchorY = this.playerSpawned ? playerChunk[1] : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
@@ -269,7 +272,7 @@ export class Engine {
                 // caves (DEEP_FLOOR_Y = -200; deep chunks load on descent).
                 for (let dy = -8; dy <= 8; dy++) {
                     this.cm.allocate(
-                        { x: playerChunk[0] + dx, y: playerChunk[1] + dy, z: playerChunk[2] + dz },
+                        { x: playerChunk[0] + dx, y: surfaceAnchorY + dy, z: playerChunk[2] + dz },
                         0,  // detailLevel 0 near player
                         W.BIOME_PLAINS
                     );
