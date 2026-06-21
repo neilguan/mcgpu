@@ -41,31 +41,17 @@ async function main() {
         if (!mouseLocked) canvas.requestPointerLock();
     });
 
-    // Suppress browser shortcuts that would destroy the in-memory world.
-    // Two layers: (1) keydown capture-phase preventDefault for common
-    // close/reload shortcuts, (2) beforeunload prompt as last-resort backup.
-    // Browsers vary on whether JS can block Ctrl+W (Chrome often can't);
-    // the beforeunload guard is the real safety net.
+    // Suppress accidental tab/window close shortcuts (Ctrl+W, Ctrl+T, etc.)
+    // that would destroy the in-memory world. DOES NOT intercept reload
+    // (Ctrl+R, F5) or Vite HMR — those are intentional dev aids.
     window.addEventListener('keydown', (e) => {
         if (e.ctrlKey || e.metaKey) {
-            if (e.code === 'KeyW' || e.code === 'KeyT' || e.code === 'KeyN'
-                || e.code === 'KeyR' || e.code === 'F4' || e.code === 'F5') {
+            if (e.code === 'KeyW' || e.code === 'KeyT' || e.code === 'KeyN') {
                 e.preventDefault();
                 e.stopPropagation();
-                return;
             }
         }
     }, { capture: true });
-
-    let suppressBeforeUnload = false;
-    window.addEventListener('beforeunload', (e) => {
-        if (suppressBeforeUnload) return;
-        if (engine && engine.cm.coordToHandle.size > 0) {
-            e.preventDefault();
-            e.returnValue = 'World state is in-memory — leaving will reset the world. Continue?';
-            return e.returnValue;
-        }
-    });
 
     document.addEventListener('keydown', (e) => {
         keysDown.add(e.code);
