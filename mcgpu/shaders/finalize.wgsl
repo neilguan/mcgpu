@@ -6,6 +6,15 @@
 //
 // go-crazy feature #5: GPU indirect draw built on-GPU. Host calls
 // pass.drawIndirect(drawBuf, 0) — no CPU readback.
+//
+// bug_hunt_66: writes cmd at slot = idx (gid.x), NOT atomicAdd slot. CPU
+// render loop iterates drawIndirect at slot i and uses activeJobs.handles[i]
+// to pick per-chunk pipeline (LOD0 no-bias vs LOD1 depthBias). atomicAdd's
+// GPU-invocation-order slots didn't match CPU-sorted order → LOD1 pipeline
+// applied to wrong chunks → z-fight persisted. With slot = idx, slot i in
+// drawBuf corresponds to activeJobs.handles[i] (CPU upload to jobListActive
+// preserves sorted order). Skipped chunks leave zeroed cmd → drawIndirect
+// no-op (vertexCount=0).
 
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -30,11 +39,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vcount = MAX_VERTS_PER_CHUNK;
     }
 
-    let slot = atomicAdd(&drawBuf.drawCount, 1u);
-    if (slot >= MAX_ACTIVE_CHUNKS) { return; }
-
-    drawBuf.cmds[slot].vertexCount   = vcount;
-    drawBuf.cmds[slot].instanceCount = 1u;
-    drawBuf.cmds[slot].firstVertex   = ci.vertexOffset;
-    drawBuf.cmds[slot].firstInstance = chunkIdx;  // bug_hunt_54: vert reads via @builtin(instance_index)
+    // bug_hunt_66: slot = idx mirrors CPU's activeJobs.handles order. drawBuf
+    // was zeroed at frame start (zeroDrawCount), so skipped chunks leave
+    // vertexCount=0 → drawIndirect no-op. No atomicAdd or drawCount bookkeeping
+    // (CPU loop hard-codes count = activeJobs.handles.length).
+    drawBuf.cmds[idx].vertexCount   = vcount;
+    drawBuf.cmds[idx].instanceCount = 1u;
+    drawBuf.cmds[idx].firstVertex   = ci.vertexOffset;
+    drawBuf.cmds[idx].firstInstance = chunkIdx;  // bug_hunt_54: vert reads via @builtin(instance_index)
 }

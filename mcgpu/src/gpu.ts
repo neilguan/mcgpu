@@ -56,6 +56,7 @@ export interface GpuResources {
     meshPipeline: GPUComputePipeline;
     finalizePipeline: GPUComputePipeline;
     renderPipeline: GPURenderPipeline;
+    renderPipelineLOD1: GPURenderPipeline;
     outlinePipeline: GPURenderPipeline;
     // Block registry
     blockRegistry: B.BlockRegistry;
@@ -303,6 +304,34 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
         fragment: { module: fragModule, entryPoint: 'main', targets: [{ format }] },
     });
 
+    // LOD1 render pipeline: same shaders as LOD0 but with depthBias pushing
+    // fragments slightly back. LOD0+LOD1 meshes share exact vertex NDC Z on
+    // overlapping voxels (same vertex world positions, same projection) →
+    // standard depth test alternates per pixel = z-fight. Bias on LOD1 makes
+    // its fragments lose the depthCompare 'less' test wherever LOD0 already
+    // wrote → LOD0 always wins shared pixels, LOD1 still fills the voxels
+    // LOD0 doesn't cover (boundary gap). Draw order-independent (works whether
+    // sort puts LOD0 first via dl tiebreak or LOD1 first).
+    // ponytail: depthBias 1 + slopeScale 1.0 covers both flat (coplanar)
+    // and steep surfaces; values are depth24plus integer units (~2^-24 NDC
+    // per unit) so bias=1 is sub-millimeter at game scale. Upgrade path: if
+    // large LOD1 surfaces still poke through at grazing angles, raise bias
+    // to 2-4 — but visible LOD1/LOD0 transition is the cue, not assumption.
+    const renderPipelineLOD1 = device.createRenderPipeline({
+        layout: pipelineLayoutRender,
+        vertex: { module: vertModule, entryPoint: 'main' },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: {
+            format: 'depth24plus',
+            depthWriteEnabled: true,
+            depthCompare: 'less',
+            depthBias: 1,
+            depthBiasSlopeScale: 1.0,
+            depthBiasClamp: 4,
+        },
+        fragment: { module: fragModule, entryPoint: 'main', targets: [{ format }] },
+    });
+
     // Outline pipeline: line-list, no cull, depthCompare 'less-equal' so the
     // wireframe shows even at equal depth (slightly inflated cube edges
     // overlap terrain depth but still pass 'lequal'). depthWriteEnabled=false
@@ -327,7 +356,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
         atlasTexture, atlasSampler,
     bgLayout0, bgLayout1,
     bindGroup0, bindGroup1, bgRender,
-    genPipeline, meshPipeline, finalizePipeline, renderPipeline, outlinePipeline,
+    genPipeline, meshPipeline, finalizePipeline, renderPipeline, renderPipelineLOD1, outlinePipeline,
     blockRegistry,
     };
 }

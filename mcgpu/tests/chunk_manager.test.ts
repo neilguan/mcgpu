@@ -127,6 +127,93 @@ describe('ChunkManager', () => {
         expect(cm.chunks[h * W.CHUNK_INFO_U32 + W.CI_OFFSET.state]).toBe(W.CS_MESHED);
     });
 
+    // bug_hunt_65: when a chunk transitions to CS_GENERATED, mark all 6
+    // already-MESHED neighbors DIRTY so they remesh their shared edge.
+    // Without this: B meshed while A was unallocated — B's edge face against A
+    // returned AIR (sampleVoxelOrNeighbor at mesh.wgsl:102), B emitted a face
+    // at the boundary. A finishes generating → B's edge face is now stale, but
+    // nothing triggered B to remesh → visible seam between adjacent chunks at
+    // every LOD1 chunk boundary (where LOD1 chunks spent frames in GENERATING
+    // before their neighbors meshed). Same-LOD only (cross-LOD handled by
+    // buildActiveListSorted overlap rules, not by neighbor DIRTY cascade).
+    describe('setState GENERATED → mark MESHED neighbors DIRTY', () => {
+        it('marks all 6 already-MESHED neighbors DIRTY on GENERATED transition', () => {
+            // Center C at (0,0,0). Neighbors at 6 axis positions, all MESHED.
+            cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;
+            cm.allocate({ x: -1, y: 0, z: 0 }, 0)!;
+            cm.allocate({ x: 0, y: 1, z: 0 }, 0)!;
+            cm.allocate({ x: 0, y: -1, z: 0 }, 0)!;
+            cm.allocate({ x: 0, y: 0, z: 1 }, 0)!;
+            cm.allocate({ x: 0, y: 0, z: -1 }, 0)!;
+            // Allocate center after neighbors exist so linkNeighbors wires them.
+            const c = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
+            // Mark neighbors MESHED; leave C GENERATING.
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dy = -1; dy <= 1; dy++) {
+                    for (let dz = -1; dz <= 1; dz++) {
+                        if (dx === 0 && dy === 0 && dz === 0) continue;
+                        const nb = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
+                        if (nb !== 1) continue;  // only 6 axis neighbors
+                        const h = cm.find({ x: dx, y: dy, z: dz })!;
+                        cm.setState(h, W.CS_MESHED);
+                    }
+                }
+            }
+            expect(cm.getState(c)).toBe(W.CS_GENERATING);
+            // Transition C → GENERATED.
+            cm.setState(c, W.CS_GENERATED);
+            // All 6 axis neighbors now DIRTY.
+            expect(cm.getState(cm.find({ x: 1, y: 0, z: 0 })!)).toBe(W.CS_DIRTY);
+            expect(cm.getState(cm.find({ x: -1, y: 0, z: 0 })!)).toBe(W.CS_DIRTY);
+            expect(cm.getState(cm.find({ x: 0, y: 1, z: 0 })!)).toBe(W.CS_DIRTY);
+            expect(cm.getState(cm.find({ x: 0, y: -1, z: 0 })!)).toBe(W.CS_DIRTY);
+            expect(cm.getState(cm.find({ x: 0, y: 0, z: 1 })!)).toBe(W.CS_DIRTY);
+            expect(cm.getState(cm.find({ x: 0, y: 0, z: -1 })!)).toBe(W.CS_DIRTY);
+        });
+
+        it('does NOT mark non-MESHED neighbors DIRTY (GENERATING/EMPTY/DIRTY left alone)', () => {
+            cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;  // will stay GENERATING
+            cm.allocate({ x: -1, y: 0, z: 0 }, 0)!;
+            cm.setState(cm.find({ x: -1, y: 0, z: 0 })!, W.CS_DIRTY);
+            const c = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
+            cm.setState(c, W.CS_GENERATED);
+            // +X neighbor was GENERATING — must stay GENERATING (not bumped to DIRTY).
+            expect(cm.getState(cm.find({ x: 1, y: 0, z: 0 })!)).toBe(W.CS_GENERATING);
+            // -X neighbor was DIRTY — must stay DIRTY (idempotent).
+            expect(cm.getState(cm.find({ x: -1, y: 0, z: 0 })!)).toBe(W.CS_DIRTY);
+        });
+
+        it('only marks neighbors MESHED at moment of transition (later MESHED transitions require separate DIRTY)', () => {
+            // A (0,0,0), B (1,0,0). Both allocated, both GENERATING.
+            // A → GENERATED. B still GENERATING → not marked DIRTY.
+            // Later B → GENERATED. A is now MESHED (in between). Should A be marked DIRTY?
+            // Yes — A meshed while B was missing → A's edge against B is stale.
+            const a = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
+            cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;  // B
+            cm.setState(a, W.CS_GENERATED);
+            const b = cm.find({ x: 1, y: 0, z: 0 })!;
+            expect(cm.getState(b)).toBe(W.CS_GENERATING);  // not promoted to DIRTY
+            // A meshes now (against B which is GENERATING → A's +X edge returns AIR → phantom face).
+            cm.setState(a, W.CS_MESHED);
+            // B finishes generating. Now A's phantom edge is stale — A must become DIRTY.
+            cm.setState(b, W.CS_GENERATED);
+            expect(cm.getState(a)).toBe(W.CS_DIRTY);
+        });
+
+        it('idempotent: setState(GENERATED) twice does not re-mark neighbors', () => {
+            // Only the transition (non-GENERATED → GENERATED) marks neighbors.
+            // Re-calling on already-GENERATED chunk is a no-op for dirty cascade.
+            const n = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;
+            cm.setState(n, W.CS_MESHED);
+            const c = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
+            cm.setState(c, W.CS_GENERATED);
+            expect(cm.getState(n)).toBe(W.CS_DIRTY);  // first transition marks
+            cm.setState(n, W.CS_MESHED);              // explicit restore
+            cm.setState(c, W.CS_GENERATED);          // already GENERATED, no-op
+            expect(cm.getState(n)).toBe(W.CS_MESHED); // not re-dirtied
+        });
+    });
+
     it('buildJobList returns only chunks in requested state', () => {
         const a = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
         const b = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;
@@ -189,6 +276,80 @@ describe('ChunkManager', () => {
             cm.allocate({ x: 0, y: 0, z: 0 }, 1);
             const empty = cm.buildJobListCapped(W.CS_GENERATING, 1, 0);
             expect(empty.handles.length).toBe(0);
+        });
+    });
+
+    // Front-to-back gen/mesh order: closest LOD1 chunk to camera gens/meshes
+    // first. Closes the visible "still-loading" gap at the LOD0/LOD1 seam —
+    // that seam appears because LOD1 has a per-frame cap (256) and Map
+    // insertion order (= allocation loop order) puts the far corner first,
+    // so the closest LOD1 ring (the donut ring adjacent to LOD0 cube) was
+    // meshing LAST. Distance sort = closest LOD1 meshed first → seam closed.
+    // Sort is 3D Euclidean, so both vertical (Y) and horizontal (XZ) distances
+    // drive ordering; chunks overhead vs sideways both count.
+    describe('buildJobListCapped (camera-sorted, closest-first)', () => {
+        it('returns handles in non-decreasing squared distance from camera', () => {
+            // Camera at origin. LOD1 chunks dimWorld=32, centers:
+            //  (-1,0,0)=(-16,16,16) d²=256+256+256=768
+            //  (1,0,0)=(48,16,16)   d²=2304+256+256=2816
+            //  (0,1,0)=(16,48,16)   d²=256+2304+256=2816 (tie with above)
+            //  (0,0,1)=(16,16,48)   d²=256+256+2304=2816 (tie with above)
+            // Allocate far-first in Map order to confirm sort overrides it.
+            cm.allocate({ x: 1, y: 0, z: 0 }, 1);
+            cm.allocate({ x: 0, y: 1, z: 0 }, 1);
+            cm.allocate({ x: 0, y: 0, z: 1 }, 1);
+            cm.allocate({ x: -1, y: 0, z: 0 }, 1);
+            const sorted = cm.buildJobListCapped(W.CS_GENERATING, 1, 100, [0, 0, 0]);
+            expect(sorted.handles.length).toBe(4);
+            // Closest must be first: (-1,0,0).
+            expect(cm.getCoord(sorted.handles[0])).toEqual([-1, 0, 0]);
+            // Verify monotonic non-decreasing squared distance.
+            const d2 = (h: number) => {
+                const [cx, cy, cz] = cm.getCoord(h);
+                const wcx = cx * 32 + 16;
+                const wcy = cy * 32 + 16;
+                const wcz = cz * 32 + 16;
+                return wcx*wcx + wcy*wcy + wcz*wcz;
+            };
+            for (let i = 1; i < sorted.handles.length; i++) {
+                expect(d2(sorted.handles[i])).toBeGreaterThanOrEqual(d2(sorted.handles[i - 1]));
+            }
+        });
+
+        it('after sort, slices to cap (closest-256 first, not first-256 by insertion)', () => {
+            // Two LOD1 chunks; cap=1. Without sort the Map-insertion-first
+            // (the far one) would win and the visible ring gap would persist.
+            // Sort flips that: closest gets the lone slot.
+            cm.allocate({ x: 10, y: 0, z: 10 }, 1);  // far
+            cm.allocate({ x: 1, y: 0, z: 0 }, 1);   // near
+            const sorted = cm.buildJobListCapped(W.CS_GENERATING, 1, 1, [0, 0, 0]);
+            expect(sorted.handles.length).toBe(1);
+            expect(cm.getCoord(sorted.handles[0])).toEqual([1, 0, 0]);
+        });
+
+        it('vertical distance drives sort (Y-axis neighbor beats XZ neighbor at same planar offset)', () => {
+            // Camera at origin. Two LOD1 chunks same |offset|=2:
+            //   (2,0,0): center (80,16,16) d²=6400+256+256=6912
+            //   (0,2,0): center (16,80,16) d²=256+6400+256=6912 (tie)
+            // Swap one to make a real difference: (0,1,0) vs (2,0,0).
+            //   (0,1,0): 16,48,16 → d²=256+2304+256=2816
+            //   (2,0,0): 80,16,16 → d²=6400+256+256=6912
+            // Y-neighbor (0,1,0) is closer → asserts vertical counts toward distance.
+            cm.allocate({ x: 2, y: 0, z: 0 }, 1);
+            cm.allocate({ x: 0, y: 1, z: 0 }, 1);
+            const sorted = cm.buildJobListCapped(W.CS_GENERATING, 1, 100, [0, 0, 0]);
+            expect(cm.getCoord(sorted.handles[0])).toEqual([0, 1, 0]);
+            expect(cm.getCoord(sorted.handles[1])).toEqual([2, 0, 0]);
+        });
+
+        it('no cameraPos → preserves old Map-insertion order (back-compat)', () => {
+            // Existing callers (and existing tests) that omit cameraPos must
+            // see the same insertion-order behavior they relied on.
+            cm.allocate({ x: 5, y: 0, z: 0 }, 1);
+            cm.allocate({ x: 6, y: 0, z: 0 }, 1);
+            const jobs = cm.buildJobListCapped(W.CS_GENERATING, 1, 100);
+            expect(cm.getCoord(jobs.handles[0])).toEqual([5, 0, 0]);
+            expect(cm.getCoord(jobs.handles[1])).toEqual([6, 0, 0]);
         });
     });
 
@@ -365,44 +526,82 @@ describe('ChunkManager', () => {
     });
 
     // Per-chunk single-LOD render rule: a LOD1 chunk overlaps 8 LOD0 chunks
-    // (2 per axis at world AABB [cx*32,(cx+1)*32)). Once any of those 8 LOD0
-    // chunks is MESHED and renders, skip the LOD1 chunk so each world voxel
-    // is drawn by exactly one LOD. Prevents the "stuck rendering both" flicker
-    // during the LOD0 remesh window after a player descends from LOD1 into
-    // LOD0 altitude within a single LOD0 chunk crossing.
-    describe('buildActiveListSorted: LOD1 skipped when LOD0 covers same space', () => {
+    // (2 per axis at world AABB [cx*32,(cx+1)*32)). Skip the LOD1 chunk ONLY
+    // when ALL 8 overlapping LOD0 coords are MESHED — meaning LOD0 fully
+    // covers the LOD1 volume. If any of the 8 is unallocated (outside LOD0
+    // cube) or still meshing, LOD1 must render to fill that gap.
+    // bug_hunt_64: prior "ANY meshed → skip" rule suppressed the entire LOD1
+    // chunk when even ONE of 8 overlapped a MESHED LOD0. On Y axis when
+    // pcy is ODD (LOD1 grid cell mis-aligned with two LOD0 chunks), the LOD1
+    // boundary chunk at dy=+2 (world Y=[64,96)) overlaps exactly ONE LOD0
+    // chunk (cy=4, world [64,80)). Meshing that LOD0 chunk suppressed the
+    // whole LOD1 chunk → world [80,96) gap above LOD0 cube.
+    describe('buildActiveListSorted: LOD1 skipped only when ALL 8 overlapping LOD0 meshed', () => {
         const setMeshed = (h: number) => cm.setState(h, W.CS_MESHED);
 
-        it('LOD1 chunk skipped when ANY of its 8 overlapping LOD0 chunks is MESHED', () => {
+        it('LOD1 chunk skipped when ALL 8 overlapping LOD0 chunks are MESHED', () => {
             // LOD1 chunk (0,0,0) covers world [0,32)^3. Overlaps LOD0
-            // (0,0,0),(1,0,0),(0,0,1)...(1,1,1). Mark just (1,0,0) MESHED.
+            // (0,0,0),(1,0,0),(0,0,1),(1,0,1),(0,1,0),(1,1,0),(0,1,1),(1,1,1).
+            // Mesh all 8 → LOD1 must be excluded.
             const lod1 = cm.allocate({ x: 0, y: 0, z: 0 }, 1)!; setMeshed(lod1);
-            const lod0 = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!; setMeshed(lod0);
-            // Other 7 LOD0 still GENERATING/EMPTY. With any overlap MESHED,
-            // LOD1 (0,0,0) must be excluded.
+            const lod0s: number[] = [];
+            for (let dx = 0; dx <= 1; dx++)
+                for (let dy = 0; dy <= 1; dy++)
+                    for (let dz = 0; dz <= 1; dz++)
+                        lod0s.push(cm.allocate({ x: dx, y: dy, z: dz }, 0)!);
+            for (const h of lod0s) setMeshed(h);
             const sorted = cm.buildActiveListSorted([0, 0, 0]);
-            expect(sorted.handles).toContain(lod0);
+            for (const h of lod0s) expect(sorted.handles).toContain(h);
             expect(sorted.handles).not.toContain(lod1);
         });
 
-        it('LOD1 chunk included when none of its 8 overlapping LOD0 chunks is MESHED', () => {
+        it('LOD1 chunk rendered when ANY of 8 overlapping LOD0 is NOT MESHED (gap prevention)', () => {
+            // Same LOD1 (0,0,0) setup, but only mesh 7 of 8. LOD1 must render
+            // to fill the world voxel that the unmeshed LOD0 would leave blank.
             const lod1 = cm.allocate({ x: 0, y: 0, z: 0 }, 1)!; setMeshed(lod1);
-            // Allocate overlapping LOD0 chunks but leave them in GENERATING.
-            cm.allocate({ x: 0, y: 0, z: 0 }, 0);
-            cm.allocate({ x: 1, y: 0, z: 0 }, 0);
-            cm.allocate({ x: 0, y: 1, z: 0 }, 0);
+            const coords: Array<[number, number, number]> = [];
+            for (let dx = 0; dx <= 1; dx++)
+                for (let dy = 0; dy <= 1; dy++)
+                    for (let dz = 0; dz <= 1; dz++)
+                        coords.push([dx, dy, dz]);
+            const handles = coords.map(([x, y, z]) => cm.allocate({ x, y, z }, 0)!);
+            // Mesh 7 of 8; leave (1,1,1) GENERATING.
+            for (let i = 0; i < 7; i++) setMeshed(handles[i]);
             const sorted = cm.buildActiveListSorted([0, 0, 0]);
             expect(sorted.handles).toContain(lod1);
         });
 
-        it('LOD1 chunk in -X,-Y,-Z space skipped when corner LOD0 (-2,-2,-2) MESHED', () => {
-            // LOD1 chunk (-1,-1,-1) covers world [-32,0)^3. Overlaps LOD0
-            // (-2,-2,-2),(-1,-2,-2),...(-1,-1,-1). Mark (-2,-2,-2) MESHED.
+        it('LOD1 chunk in -X,-Y,-Z space: skipped only when ALL of (-2..-1)³ MESHED', () => {
+            // LOD1 (-1,-1,-1) covers [-32,0)^3. Overlaps LOD0 (-2,-2,-2)..(-1,-1,-1).
             const lod1 = cm.allocate({ x: -1, y: -1, z: -1 }, 1)!; setMeshed(lod1);
-            const lod0 = cm.allocate({ x: -2, y: -2, z: -2 }, 0)!; setMeshed(lod0);
+            for (let dx = -2; dx <= -1; dx++)
+                for (let dy = -2; dy <= -1; dy++)
+                    for (let dz = -2; dz <= -1; dz++)
+                        setMeshed(cm.allocate({ x: dx, y: dy, z: dz }, 0)!);
             const sorted = cm.buildActiveListSorted([0, 0, 0]);
-            expect(sorted.handles).toContain(lod0);
             expect(sorted.handles).not.toContain(lod1);
+        });
+
+        // bug_hunt_64: regression for the Y-axis gap at LOD0/LOD1 boundary.
+        it('LOD1 chunk at Y-boundary renders when 7 of 8 overlapping LOD0 are NOT allocated (out-of-cube gap)', () => {
+            // Player at pcy=1, anchorY1=0 (camY in [16,32)). LOD0 cube Y range
+            // = pcy-3..pcy+3 = -2..4. LOD1 chunk at (0,2,0) covers world Y
+            // [64,96), XZ (0,0) world [0,32)^2. Overlaps 8 LOD0 coords:
+            //   x ∈ {0,1}, y ∈ {4,5}, z ∈ {0,1}.
+            // LOD0 only allocates y=4 (still in cube, pcy+3=4). Coords with y=5
+            // are OUTSIDE the LOD0 cube → not allocated → not in meshedLOD0.
+            // So 4 of 8 are meshed, 4 of 8 unallocated → LOD1 must render to
+            // cover world Y [80,96) gap above LOD0.
+            const lod1 = cm.allocate({ x: 0, y: 2, z: 0 }, 1)!; setMeshed(lod1);
+            // Mesh the 4 LOD0 chunks at y=4 that DO exist:
+            setMeshed(cm.allocate({ x: 0, y: 4, z: 0 }, 0)!);
+            setMeshed(cm.allocate({ x: 1, y: 4, z: 0 }, 0)!);
+            setMeshed(cm.allocate({ x: 0, y: 4, z: 1 }, 0)!);
+            setMeshed(cm.allocate({ x: 1, y: 4, z: 1 }, 0)!);
+            // The other 4 coords (y=5) NOT allocated — LOD0 cube rY=3 cannot
+            // reach. LOD1 must render.
+            const sorted = cm.buildActiveListSorted([0, 16, 0]);
+            expect(sorted.handles).toContain(lod1);
         });
 
         it('LOD1 chunk not overlapping any LOD0 chunk is unaffected (no false skip)', () => {

@@ -70,9 +70,17 @@ describe('WGSL source invariants', () => {
         expect(src).not.toMatch(/ci\.vertexCount\s*==\s*0u/);
     });
 
-    it('finalize.wgsl: atomicAdd on drawBuf.drawCount (atomic<u32>) — valid WGSL', () => {
+    it('finalize.wgsl: writes cmd at slot = idx (matches CPU-sorted active order)', () => {
+        // bug_hunt_66: was atomicAdd(drawCount) → slot ordering GPU-invocation-
+        // dependent, didn't match CPU's sorted activeJobs.handles. Per-chunk
+        // pipeline selection (LOD0 vs LOD1 depthBias) read wrong chunk's dl
+        // → depthBias applied to wrong chunks → z-fight. Now slot=idx mirrors
+        // activeJobs.handles upload order to jobListActive.
         const src = readShader('finalize.wgsl');
-        expect(src).toContain('atomicAdd(&drawBuf.drawCount, 1u)');
+        expect(src).toContain('drawBuf.cmds[idx]');
+        // Must NOT use atomicAdd for slot anymore (CPU loop hard-codes count
+        // via activeJobs.handles.length; skipped chunks leave zeroed cmd).
+        expect(src).not.toContain('atomicAdd(&drawBuf.drawCount');
     });
 
     it('common.wgsl: ChunkInfo is 16 u32 fields (64B, no _pad0)', () => {

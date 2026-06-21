@@ -101,7 +101,14 @@ describe('engine constants', () => {
     // bug_hunt_59: stale LOD1 chunks in donut hole weren't evicted after player
     // moved to new LOD1 chunk. Symptom: LOD0+LOD1 overlapped on same world
     // space after XZ movement.
-    describe('shouldEvictLOD (bug_hunt_59: stale LOD1 in donut hole)', () => {
+    // bug_hunt_64: donut-hole LOD1 chunks must NOT be evicted on overlap alone.
+    // The skip-on-ANY render rule (buildActiveListSorted) skips them once ANY
+    // of their 8 overlapping LOD0 chunks is MESHED, so eviction is redundant —
+    // and evicting early carves a visible 1-chunk gap during LOD0 cube Y
+    // crossings (the new LOD0 chunk is still GENERATING while the LOD1 fallback
+    // gets freed). Eviction now only triggers when the LOD1 chunk falls outside
+    // the LOD1 cube.
+    describe('shouldEvictLOD (bug_hunt_64: donut-hole LOD1 kept until cube moves past)', () => {
         it('LOD0 chunk well inside LOD0 cube → keep', () => {
             expect(shouldEvictLOD(0, 0, 0, 0)).toBe(false);
             expect(shouldEvictLOD(0, 5, 2, 5)).toBe(false);
@@ -120,11 +127,11 @@ describe('engine constants', () => {
             expect(shouldEvictLOD(1, 0, RENDER_RADIUS_Y_LOD1 + 1, 0)).toBe(true);
         });
 
-        it('LOD1 chunk inside donut hole (overlaps LOD0) → evict', () => {
-            // bug_hunt_59: chunk moved into donut hole after player crossed.
-            // Was: kept (only outer-cube check) → LOD0+LOD1 overlap.
-            expect(shouldEvictLOD(1, 0, 0, 0)).toBe(true);
-            expect(shouldEvictLOD(1, 3, 0, 3)).toBe(true);
+        it('LOD1 chunk inside donut hole (overlaps LOD0) → KEEP (skip-on-ANY render rule handles it)', () => {
+            // bug_hunt_64: donut-hole LOD1 chunk remains allocated so it can fill
+            // the LOD0/LOD1 seam while new LOD0 chunk is generating.
+            expect(shouldEvictLOD(1, 0, 0, 0)).toBe(false);
+            expect(shouldEvictLOD(1, 3, 0, 3)).toBe(false);
         });
 
         it('LOD1 chunk outside donut hole (donut outer ring) → keep', () => {

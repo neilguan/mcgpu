@@ -190,8 +190,41 @@ export class ChunkManager {
     }
 
     // Set chunk state. Used by gpu.ts to update state after a dispatch.
+    // bug_hunt_65: when transition → CS_GENERATED, mark all 6 already-MESHED
+    // same-LOD neighbors DIRTY so they remesh the shared edge. Without this,
+    // a neighbor that meshed while this chunk was unallocated (or GENERATING)
+    // has a stale boundary face: sampleVoxelOrNeighbor returned BLOCK_AIR
+    // (mesh.wgsl:102-105) at mesh time, the neighbor emitted a face on the
+    // shared edge. Now this chunk has actual voxels — neighbor's edge face
+    // is wrong, but nothing would trigger a remesh → visible seam between
+    // every adjacent pair of chunks at LOD1 boundaries (where chunks spend
+    // frames in GENERATING before their neighbors mesh).
+    // Idempotent: only the transition (prev != GENERATED → GENERATED) marks
+    // neighbors. Re-calling on already-GENERATED chunk is a no-op.
+    // Same-LOD only: cross-LOD neighbor links don't exist (linkNeighbors
+    // filters by detailLevel), so this naturally scopes to within-LOD.
     setState(handle: number, state: number): void {
-        this.chunks[handle * W.CHUNK_INFO_U32 + W.CI_OFFSET.state] = state;
+        const b = handle * W.CHUNK_INFO_U32;
+        const prev = this.chunks[b + W.CI_OFFSET.state];
+        this.chunks[b + W.CI_OFFSET.state] = state;
+        if (prev !== W.CS_GENERATED && state === W.CS_GENERATED) {
+            const neighborOffsets = [
+                W.CI_OFFSET.neighbors_posX,
+                W.CI_OFFSET.neighbors_negX,
+                W.CI_OFFSET.neighbors_posY,
+                W.CI_OFFSET.neighbors_negY,
+                W.CI_OFFSET.neighbors_posZ,
+                W.CI_OFFSET.neighbors_negZ,
+            ];
+            for (const off of neighborOffsets) {
+                const n = this.chunks[b + off];
+                if (n === W.NEIGHBOR_NONE) continue;
+                const nb = n * W.CHUNK_INFO_U32;
+                if (this.chunks[nb + W.CI_OFFSET.state] === W.CS_MESHED) {
+                    this.chunks[nb + W.CI_OFFSET.state] = W.CS_DIRTY;
+                }
+            }
+        }
     }
 
     // Typed field readers. The chunks array is Uint32Array-backed, but coord
@@ -255,17 +288,54 @@ export class ChunkManager {
     // `fromState` for chunks at `detailLevel`, padded to MAX_ACTIVE_CHUNKS.
     // Engine uses this to give LOD0 gen priority: LOD1 gen cap dropped to 0
     // while LOD0 has GENERATING backlog, so LOD0 finishes first.
-    buildJobListCapped(fromState: number, detailLevel: number, cap: number): { handles: number[]; ssbo: Uint32Array } {
+    //
+    // `cameraPos` (optional): when supplied, collect ALL matching candidates,
+    // sort by squared distance to camera (closest-first), then slice to cap.
+    // ponytail: 3D Euclidean dist² handles vertical Y AND horizontal XZ in
+    // one metric — no separate per-axis sort. O(n log n) over per-LOD job
+    // pool (~8k LOD1 max), <0.5ms in profile. Without cameraPos: preserve
+    // Map-insertion order for back-compat with existing callers/tests.
+    // Closes the LOD0/LOD1 visible seam: closest LOD1 ring meshes before the
+    // far ring instead of allocation-loop far-corner-first.
+    buildJobListCapped(
+        fromState: number,
+        detailLevel: number,
+        cap: number,
+        cameraPos?: [number, number, number],
+    ): { handles: number[]; ssbo: Uint32Array } {
         const handles: number[] = [];
         if (cap <= 0) {
             return { handles, ssbo: new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF) };
         }
+        const wantSort = cameraPos !== undefined;
+        const entries: Array<{ h: number; d2: number }> = [];
+        const scale = W.worldScale(detailLevel);
+        const dimWorld = W.CHUNK_DIM * scale;
         for (const [_, handle] of this.coordToHandle) {
-            if (handles.length >= cap) break;
             const b = handle * W.CHUNK_INFO_U32;
             if (this.chunks[b + W.CI_OFFSET.state] !== fromState) continue;
             if (this.chunks[b + W.CI_OFFSET.detailLevel] !== detailLevel) continue;
-            handles.push(handle);
+            if (wantSort) {
+                const cx = this.chunks[b + W.CI_OFFSET.coordX] | 0;
+                const cy = this.chunks[b + W.CI_OFFSET.coordY] | 0;
+                const cz = this.chunks[b + W.CI_OFFSET.coordZ] | 0;
+                const wcx = cx * dimWorld + dimWorld / 2;
+                const wcy = cy * dimWorld + dimWorld / 2;
+                const wcz = cz * dimWorld + dimWorld / 2;
+                const dx = wcx - cameraPos[0];
+                const dy = wcy - cameraPos[1];
+                const dz = wcz - cameraPos[2];
+                entries.push({ h: handle, d2: dx*dx + dy*dy + dz*dz });
+            } else {
+                // back-compat path: insertion order, break at cap (old behavior).
+                if (handles.length >= cap) break;
+                handles.push(handle);
+            }
+        }
+        if (wantSort) {
+            entries.sort((a, b) => a.d2 - b.d2);
+            const n = Math.min(cap, entries.length);
+            for (let i = 0; i < n; i++) handles.push(entries[i].h);
         }
         const ssbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
         ssbo.set(handles);
@@ -292,10 +362,14 @@ export class ChunkManager {
     // ponytail: squared-distance sort via Array.sort, no GPU readback. O(n log n),
     // ~10k chunks/frame ceiling — measured <0.5ms in profile. Upgrade path:
     // bitonic sort on GPU if CPU sort shows in flame graph.
-    // Single-LOD render rule: a LOD1 chunk whose world AABB overlaps any
-    // MESHED/DIRTY/MESHING LOD0 chunk is skipped from the render list. Each
-    // world voxel is drawn by exactly one LOD; the LOD0 remesh window after
-    // descending from LOD1 altitude no longer flickers between both.
+    // Single-LOD render rule: a LOD1 chunk is skipped only if ALL 8 of its
+    // overlapping LOD0 coords (2x2x2 AABB) are MESHED/DIRTY/MESHING — meaning
+    // LOD0 fully covers the LOD1 volume. Coords outside LOD0 cube (never
+    // allocated) count as not-meshed → LOD1 must render to fill them,
+    // preventing the Y-axis LOD0/LOD1 boundary gap (see bug_hunt_64 below).
+    // Trade-off: brief flicker when one of 8 LOD0 is mid-remesh (LOD1 + LOD0
+    // render simultaneously for ~1 frame). Acceptable vs permanent boundary
+    // gap.
     buildActiveListSorted(cameraPos: [number, number, number]): { handles: number[]; ssbo: Uint32Array } {
         const handleEntries: Array<{ h: number; d2: number; dl: number; cx: number; cy: number; cz: number }> = [];
         // Collect MESHED LOD0 chunk coords. Key format mirrors coordKey but
@@ -323,20 +397,35 @@ export class ChunkManager {
             const cx = this.chunks[b + W.CI_OFFSET.coordX] | 0;
             const cy = this.chunks[b + W.CI_OFFSET.coordY] | 0;
             const cz = this.chunks[b + W.CI_OFFSET.coordZ] | 0;
-            // Single-LOD rule: skip LOD1 chunk if any of its 8 overlapping
-            // LOD0 coords is MESHED. LOD1 covers 32 world blocks per axis =
-            // 2 LOD0 chunks per axis (cx*2 .. cx*2+1). Works for negatives:
-            // cx=-1 → world [-32,0) → LOD0 cx*2=-2, cx*2+1=-1. ✓
+            // Single-LOD rule: skip LOD1 chunk ONLY when ALL 8 of its
+            // overlapping LOD0 coords are MESHED — meaning LOD0 fully covers
+            // the LOD1 volume. If any of the 8 is unallocated (out-of-cube
+            // boundary) or still meshing, LOD1 must render to fill that gap.
+            // LOD1 covers 32 world blocks per axis = 2 LOD0 chunks per axis
+            // (cx*2 .. cx*2+1). Works for negatives: cx=-1 → world [-32,0)
+            // → LOD0 cx*2=-2, cx*2+1=-1. ✓
+            // bug_hunt_64: prior "ANY meshed → skip" rule suppressed the
+            // entire LOD1 chunk when even ONE of 8 overlapped a MESHED LOD0.
+            // On Y axis when pcy is ODD (LOD1 grid cell mis-aligned with two
+            // LOD0 chunks), the LOD1 boundary chunk at dy=+2 (world Y=[64,96))
+            // overlaps exactly ONE LOD0 chunk (cy=4, world [64,80)). Meshing
+            // that LOD0 chunk suppressed the whole LOD1 chunk → world [80,96)
+            // gap above LOD0 cube. "ALL meshed" rule keeps LOD1 rendering
+            // until every overlapping LOD0 coord is fully meshed (or would
+            // be allocated+meshed if it existed in the LOD0 cube).
+            // Trade-off: brief flicker during LOD0 partial-mesh transitions
+            // (LOD1 + LOD0 visible simultaneously for ~1 frame while one of
+            // the 8 is GENERATED→MESHED). Acceptable for gap-free render.
             if (dl === 1) {
-                let skip = false;
-                for (let dx = cx * 2; !skip && dx <= cx * 2 + 1; dx++) {
-                    for (let dy = cy * 2; !skip && dy <= cy * 2 + 1; dy++) {
-                        for (let dz = cz * 2; !skip && dz <= cz * 2 + 1; dz++) {
-                            if (meshedLOD0.has(`${dx},${dy},${dz}`)) skip = true;
+                let allCovered = true;
+                for (let dx = cx * 2; allCovered && dx <= cx * 2 + 1; dx++) {
+                    for (let dy = cy * 2; allCovered && dy <= cy * 2 + 1; dy++) {
+                        for (let dz = cz * 2; allCovered && dz <= cz * 2 + 1; dz++) {
+                            if (!meshedLOD0.has(`${dx},${dy},${dz}`)) allCovered = false;
                         }
                     }
                 }
-                if (skip) continue;
+                if (allCovered) continue;
             }
             const wcx = cx * dimWorld + dimWorld / 2;
             const wcy = cy * dimWorld + dimWorld / 2;

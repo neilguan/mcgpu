@@ -14,7 +14,12 @@ export function worldScaleForDetailLevel(detailLevel: number): number {
 
 // Phase 3: should a chunk at LOD-relative offset (dx,dy,dz) be evicted?
 // LOD0: evict if outside LOD0 cube (Chebyshev distance > cube radius).
-// LOD1: evict if outside LOD1 cube OR falls in donut hole (now overlaps LOD0).
+// LOD1: evict if outside LOD1 cube. Donut-hole overlap is NOT an eviction
+// trigger — skip-on-ANY render rule (buildActiveListSorted) skips the LOD1
+// chunk once ANY of its 8 overlapping LOD0 chunks is MESHED, so eviction is
+// redundant.
+// bug_hunt_64: early donut-hole eviction carved a 1-chunk gap during LOD0
+// cube Y crossings (new LOD0 chunk GENERATING while LOD1 fallback got freed).
 export function shouldEvictLOD(dl: number, dx: number, dy: number, dz: number): boolean {
     if (dl === 0) {
         return Math.abs(dx) > RENDER_RADIUS
@@ -22,13 +27,9 @@ export function shouldEvictLOD(dl: number, dx: number, dy: number, dz: number): 
             || Math.abs(dz) > RENDER_RADIUS;
     }
     if (dl === 1) {
-        if (Math.abs(dx) > RENDER_RADIUS_LOD1
+        return Math.abs(dx) > RENDER_RADIUS_LOD1
             || Math.abs(dy) > RENDER_RADIUS_Y_LOD1
-            || Math.abs(dz) > RENDER_RADIUS_LOD1) return true;
-        // bug_hunt_59: LOD1 chunks that moved into the donut hole (now overlap
-        // LOD0 cube after player crossed into a new LOD1 chunk) must also be
-        // evicted to prevent LOD0+LOD1 double-render on same world space.
-        return lod1InDonutHole(dx, dy, dz);
+            || Math.abs(dz) > RENDER_RADIUS_LOD1;
     }
     return true;
 }
@@ -413,18 +414,19 @@ export class Engine {
         const lod0MeshPending = this.countMeshingByLOD(0);
         const lod1MeshCap = lod0MeshPending > 0 ? 0 : MAX_LOD1_MESH_PER_FRAME;
 
-        const lod0GenJobs = cm.buildJobListCapped(W.CS_GENERATING, 0, 1 << 30);
-        const lod1GenJobs = cm.buildJobListCapped(W.CS_GENERATING, 1, lod1GenCap);
+        const lod0GenJobs = cm.buildJobListCapped(W.CS_GENERATING, 0, 1 << 30, [camera.pos[0], camera.pos[1], camera.pos[2]]);
+        const lod1GenJobs = cm.buildJobListCapped(W.CS_GENERATING, 1, lod1GenCap, [camera.pos[0], camera.pos[1], camera.pos[2]]);
         const genJobs = lod0GenJobs.handles.concat(lod1GenJobs.handles);
         const genSsbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
         genSsbo.set(genJobs);
 
+        const camPos: [number, number, number] = [camera.pos[0], camera.pos[1], camera.pos[2]];
         const lod0MeshJobs = cm
-            .buildJobListCapped(W.CS_GENERATED, 0, 1 << 30).handles
-            .concat(cm.buildJobListCapped(W.CS_DIRTY, 0, 1 << 30).handles);
+            .buildJobListCapped(W.CS_GENERATED, 0, 1 << 30, camPos).handles
+            .concat(cm.buildJobListCapped(W.CS_DIRTY, 0, 1 << 30, camPos).handles);
         const lod1MeshJobs = cm
-            .buildJobListCapped(W.CS_GENERATED, 1, lod1MeshCap).handles
-            .concat(cm.buildJobListCapped(W.CS_DIRTY, 1, lod1MeshCap).handles);
+            .buildJobListCapped(W.CS_GENERATED, 1, lod1MeshCap, camPos).handles
+            .concat(cm.buildJobListCapped(W.CS_DIRTY, 1, lod1MeshCap, camPos).handles);
         const meshJobs = lod0MeshJobs.concat(lod1MeshJobs);
         const meshSsbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
         meshSsbo.set(meshJobs);
@@ -611,13 +613,29 @@ export class Engine {
                 depthStoreOp: 'store',
             },
         });
-        renderPass.setPipeline(gpu.renderPipeline);
+        // Per-chunk pipeline: LOD0 uses renderPipeline (no depth bias), LOD1
+        // uses renderPipelineLOD1 (depthBias pushes fragments back so LOD0
+        // wins z-fought shared voxels via depthCompare 'less'). activeJobs is
+        // sorted by distance then by dl ascending (LOD0 wins ties), so the
+        // dl flips at most once per frame — setPipeline called ≤2x.
+        // ponytail: linear scan with per-iter getDetailLevel. O(active) ~2-8k
+        // uint reads; negligible vs drawIndirect dispatch cost. Upgrade path:
+        // cm.buildActiveListSorted could return handle+dl pairs to skip the
+        // re-read; do only if profiler flags this loop.
         renderPass.setBindGroup(0, gpu.bgRender);
         renderPass.setBindGroup(1, gpu.bindGroup1);
         const drawCmdHeader = 16;
         p.drawCalls = activeJobs.handles.length;
         p.drawVerts = activeJobs.handles.length * W.MAX_VERTS_PER_CHUNK;
+        let curPipeline: GPURenderPipeline | null = null;
         for (let i = 0; i < activeJobs.handles.length; i++) {
+            const h = activeJobs.handles[i];
+            const dl = cm.getDetailLevel(h);
+            const pipe = dl === 1 ? gpu.renderPipelineLOD1 : gpu.renderPipeline;
+            if (pipe !== curPipeline) {
+                renderPass.setPipeline(pipe);
+                curPipeline = pipe;
+            }
             renderPass.drawIndirect(gpu.drawBuf, drawCmdHeader + i * W.DRAW_CMD_BYTES);
         }
         renderPass.setPipeline(gpu.outlinePipeline);
