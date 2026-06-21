@@ -180,8 +180,10 @@ fn main(
 
     let slot = ci.slot;
     let chunkCoord = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ);
-    let worldScale = i32(1u << ci.detailLevel);
-    let worldBase = chunkCoord * vec3<i32>(i32(CHUNK_DIM)) * vec3<i32>(worldScale);
+    // ponytail: worldScale hardcoded to 1 — same reason as gen.wgsl
+    // (ci.detailLevel reads wrong on GPU; LOD not implemented, always 1).
+    let worldScale: i32 = 1;
+    let worldBase = chunkCoord * vec3<i32>(i32(CHUNK_DIM));
     let cornerScale = worldScale;
 
     for (var ly: u32 = 0u; ly < CHUNK_DIM; ly = ly + 1u) {

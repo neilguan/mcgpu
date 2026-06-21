@@ -77,10 +77,17 @@ fn main(
 
     let chunkCoord = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ);
     let slot = ci.slot;
-    // DH: detailLevel naming (was `tier`). N -> voxel covers (1<<N)^3 world blocks.
-    let detailLevel = ci.detailLevel;
-    let worldScale = i32(1u << detailLevel);
-    let worldBase = chunkCoord * vec3<i32>(i32(CHUNK_DIM)) * vec3<i32>(worldScale);
+    // ponytail: detailLevel + worldScale hardcoded to 0/1 — the LOD system
+    // (DH borrow) was never wired up in the engine; allocate() always passes
+    // detailLevel=0, so worldScale MUST be 1. Reading ci.detailLevel here
+    // produced period-4 column gaps along X (symptom: 4 of every 16 columns
+    // filled), implying the GPU read of ci.detailLevel returned 2 not 0.
+    // Likely cause: WGSL struct layout quirk / misaligned read of u32 field
+    // at offset 20 in ChunkInfo. Until LOD lands, hardcode 1 (no chunk ever
+    // uses detailLevel>0).
+    // YAGNI ceiling: revisit when LOD render distance is added.
+    let worldScale: i32 = 1;
+    let worldBase = chunkCoord * vec3<i32>(i32(CHUNK_DIM));
 
     let lx = local.x;
     let lz = local.y;
@@ -92,12 +99,13 @@ fn main(
 
     // Detail-level octave cut: tier N uses (BASE - N) octaves per source.
     // tectonic: each source has its own _OCTAVES const; apply the same tier cut.
-    let cont_octaves  = max(2, CONT_OCTAVES  - i32(detailLevel));
-    let elev_octaves  = max(2, ELEV_OCTAVES  - i32(detailLevel));
-    let hill_octaves  = max(1, HILL_OCTAVES  - i32(detailLevel));
-    let ridge_octaves = max(1, RIDGE_OCTAVES - i32(detailLevel));
-    let valley_octaves = max(1, VALLEY_OCTAVES - i32(detailLevel));
-    let mount_octaves = max(1, MOUNT_OCTAVES - i32(detailLevel));
+    // ponytail: detailLevel always 0 near player (LOD not implemented).
+    let cont_octaves  = max(2, CONT_OCTAVES);
+    let elev_octaves  = max(2, ELEV_OCTAVES);
+    let hill_octaves  = max(1, HILL_OCTAVES);
+    let ridge_octaves = max(1, RIDGE_OCTAVES);
+    let valley_octaves = max(1, VALLEY_OCTAVES);
+    let mount_octaves = max(1, MOUNT_OCTAVES);
 
     let pCont   = vec3<f32>(f32(colPos.x), 0.0, f32(colPos.y)) * vec3<f32>(CONT_FREQ);
     let pElev   = vec3<f32>(f32(colPos.x), 0.0, f32(colPos.y)) * vec3<f32>(ELEV_FREQ);
