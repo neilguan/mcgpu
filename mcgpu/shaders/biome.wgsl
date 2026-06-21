@@ -88,6 +88,21 @@ fn strataBlock(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
             surf = 3u;
             subsurf = 2u;
         }
+        case BIOME_JUNGLE: {
+            // bug_hunt_40: jungle — lush grass + mossy cobble subsurface.
+            // Distinct from plains/forest via Mossy Cobblestone (block 48).
+            surf = 3u;       // grass (jungle variant via temp/humid)
+            subsurf = 48u;   // mossy_cobblestone
+            STRATA_SUB_DEPTH = 4;
+        }
+        case BIOME_MESA: {
+            // bug_hunt_40: mesa — terracotta strata. Block 24 = orange
+            // terracotta; layered with red sand (12) subsurface. Visible
+            // color bands on cliff faces — signature mesa look.
+            surf = 24u;      // orange_terracotta
+            subsurf = 12u;   // red_sand
+            STRATA_SUB_DEPTH = 6;
+        }
         case BIOME_MOUNTAINS: {
             // Mountain: rock cap above y=70, grass below.
             if (worldY > 70) {
@@ -112,7 +127,20 @@ fn strataBlock(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) -> u32 {
         surf = 25u;  // snow cap
     }
 
-    if (depthBelowSurface == 0) { return surf; }
+    if (depthBelowSurface == 0) {
+        // bug_hunt_40: probabilistic surface features for variety.
+        // Cactus in desert/savanna (~2% of surface cols), log stumps in
+        // jungle/forest (~3%). Single-voxel only (no tree geometry yet) —
+        // visual cue that biome differs even at distance.
+        let featN = hash01(vec3<u32>(wpos + vec3<i32>(7, 13, 19)));
+        if ((biomeId == BIOME_DESERT || biomeId == BIOME_SAVANNA) && featN > 0.98) {
+            return 26u;  // cactus
+        }
+        if ((biomeId == BIOME_JUNGLE || biomeId == BIOME_FOREST) && featN > 0.97) {
+            return 17u;  // jungle_log / oak_log
+        }
+        return surf;
+    }
     if (depthBelowSurface <= STRATA_SUB_DEPTH) { return subsurf; }
 
     // Stratum: stone (y>0) or deepslate (y<=0).
@@ -142,19 +170,13 @@ fn dispatch_biome_block(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) 
         // At or below surface: strata picks surf/subsurf/stratum.
         blockId = strataBlock(biomeId, wpos, worldY, surfY);
 
-        // Cave carve only below surface-stable depth (16). Surface zone stays
-        // solid so terrain doesn't get cheese holes in plains.
-        // bug_hunt_40: was ridgedFbm > 0.80 (20% of underground voxels carve) →
-        // Swiss cheese. Tightened to 0.88 (~5% carve volume — concentrated
-        // caverns, not pervasive). Combined with cheese + worm tightening in
-        // gen.wgsl, total underground carve ~5-8% (was 25-30%).
-        if (depthBelowSurface > 16) {
-            let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.018, 3);
-            if (caveNoise > 0.88) {
-                blockId = BLOCK_AIR;
-                if (worldY < -48 && depthBelowSurface > 8) { blockId = 21u; }  // lava
-            }
-        }
+        // Cave carve: REMOVED from biome dispatch (bug_hunt_40). Was a third
+        // independent 3D ridged-noise carve that stacked with gen.wgsl's
+        // worm-tunnels + cheese carve → 45% of underground voxels were air
+        // (Swiss cheese). Cheese carve in gen.wgsl now handles all caves
+        // centrally with one tightened threshold (-0.70 → ~1% carve).
+        // ponytail: one cave system, not three. Re-enable here ONLY if
+        // biome-specific cave styles (e.g., lush caves in jungle) are added.
 
         // Ore veins in stone/deepslate.
         if (blockId == 1u || blockId == 47u) {
@@ -172,6 +194,7 @@ fn dispatch_biome_block(biomeId: u32, wpos: vec3<i32>, worldY: i32, surfY: i32) 
 // Returns BIOME_* id. When GEN_FLAG_TEMPHUMID_BIO is off, callers should use
 // whatever biomeId was assigned per-chunk by the CPU (BiomePlains for spawn).
 // bug_hunt_22: expanded from quadrant to 5x5 grid (savanna/taiga/snowy/beach/swamp).
+// bug_hunt_40: +2 biomes (jungle, mesa). Humid hot → jungle; dry very-hot → mesa.
 // Mapping follows tectonic climate parameter concept (temperature + vegetation
 // noise from __constants/noise/{temperature,vegetation}.json — both xz_scale=0.25).
 // ponytail: beach is special — detected by proximity to sea level, not temp/humid.
@@ -190,8 +213,10 @@ fn biomeFromTempHumid(chunkCoordX: i32, chunkCoordZ: i32) -> u32 {
 
     // Hot band (temp > 0.3):
     if (temp > 0.3) {
+        if (humid < -0.4) { return BIOME_MESA; }    // very dry hot → mesa
         if (humid < -0.2) { return BIOME_DESERT; }
         if (humid < 0.0)  { return BIOME_SAVANNA; }
+        if (humid > 0.3)  { return BIOME_JUNGLE; }   // wet hot → jungle
         return BIOME_PLAINS;
     }
 

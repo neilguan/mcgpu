@@ -76,7 +76,7 @@ const BAND_BLEND_WIDTH           : f32 = 0.050;
 const CHEESE_FREQ                : f32 = 0.025000;
 const CHEESE_Y_SCALE             : f32 = 0.666;
 const CHEESE_ADDITIVE            : f32 = 0.270;
-const CHEESE_THRESH              : f32 = -0.550;
+const CHEESE_THRESH              : f32 = -0.700;
 const CHEESE_MIN_DEPTH           : i32 = 32;
 
 const WEATHERING_FREQ            : f32 = 0.025000;
@@ -332,26 +332,21 @@ fn main(
             blockId = 10u;
         }
 
-        // go-crazy #3: worm-tunnel caves. 8 directional walks via hashed offset field.
-        // ponytail: 8 hardcoded seeds; ceiling = visible tunnel density ~ matches
-        // vanilla cave frequency. Upgrade: parametrize seed count via FrameUbo.
-        // bug_hunt_11: was surfaceHeight - 4 → carves began 5 below surface,
-        // leaving only 5 blocks of solid terrain visible (grass + 3 dirt + 1
-        // stone) before everything got chewed to caves. Push to -16 so surface
-        // shows a proper 17-block-deep solid crust (grass + 3 dirt + 13 stone).
-        // bug_hunt_40: tighten tunnel radius 0.06→0.04 (narrower veins) + push
-        // depth -16→-24 so surface crust is 25 blocks deep. Combined w/ cheese
-        // carve tightened (-0.55) + dispatch_biome_block cave carve (>0.80
-        // ridged threshold), total carve volume ~5-8% of underground voxels
-        // (was 25-30% → Swiss cheese).
+        // go-crazy #3: worm-tunnel caves. 3 directional walks (was 8).
+        // ponytail: 8 seeds × |n|<0.04 ≈ 39% carve probability per voxel —
+        // underground was Swiss cheese. 3 seeds × |n|<0.02 ≈ 6% carve.
+        // Upgrade: parametrize seed count via FrameUbo if more variety needed.
+        // bug_hunt_11: was surfaceHeight - 4 → carves began 5 below surface.
+        // bug_hunt_40: tighten radius 0.06→0.02 + depth -16→-32; cut seeds 8→3.
+        // Total underground carve target ~7% (was 45%): worm 6% + cheese 1%.
         if ((frame.genFlags & GEN_FLAG_WORM_CAVES) != 0u
-            && worldY < surfaceHeight - 24) {
-            for (var w: i32 = 0; w < 8; w = w + 1) {
+            && worldY < surfaceHeight - 32) {
+            for (var w: i32 = 0; w < 3; w = w + 1) {
                 let seed = vec3<i32>(w * 31 + 7, w * 17 + 3, w * 13 + 5);
                 let wormPos = vec3<f32>(wpos) * WORM_FREQ + vec3<f32>(f32(seed.x), f32(seed.y), f32(seed.z));
                 let n = perlin3(wormPos);
                 // Carve if within radius of worm tunnel centerline (n near 0).
-                if (abs(n) < 0.04) {
+                if (abs(n) < 0.02) {
                     blockId = BLOCK_AIR;
                     if (worldY < -48) { blockId = 21u; }  // lava floor
                     break;

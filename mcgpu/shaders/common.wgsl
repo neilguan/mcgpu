@@ -42,7 +42,12 @@ const BIOME_TAIGA     : u32 = 6u;
 const BIOME_SNOWY     : u32 = 7u;
 const BIOME_BEACH     : u32 = 8u;
 const BIOME_SWAMP     : u32 = 9u;
-const BIOME_COUNT     : u32 = 10u;
+// bug_hunt_40: +2 biomes for surface variety. Jungle = wet hot (lush grass +
+// mossy cobble subsurface). Mesa = dry hot (terracotta strata — distinct
+// color band visible on cliff faces). Total: 12 biomes.
+const BIOME_JUNGLE    : u32 = 10u;
+const BIOME_MESA      : u32 = 11u;
+const BIOME_COUNT     : u32 = 12u;
 
 const BLOCK_AIR : u32 = 0u;
 
