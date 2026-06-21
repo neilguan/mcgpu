@@ -116,6 +116,42 @@ describe('bug_hunt_28 — noise hash + gradient table', () => {
   })
 })
 
+describe('bug_hunt_29 — f32→u32 cast at negative lattice cells', () => {
+  // Player observed chunk-period terrain repetition when walking into -x,-z
+  // territory. Root cause: perlin3 + simplex3 built lattice corner indices as
+  // `vec3<u32>(i)` where i was a NEGATIVE f32 from floor(p). WGSL spec says
+  // f32→u32 of an out-of-range value is implementation-defined; most backends
+  // clamp to 0, collapsing every negative-quadrant lattice point to (0,0,0).
+  // Result: one constant gradient across all negative cells → degenerate,
+  // chunk-period terrain in the (-x,-z) quadrant.
+  //
+  // Fix: stage through i32 (well-defined round-to-nearest for f32 in i32
+  // range) then i32→u32 (well-defined modulo 2^32 wraparound). Structural
+  // test asserts the staging cast exists; runtime behavior verified via the
+  // screenshot-hash debug loop (AGENTS.md).
+  const stripped = noiseWgsl.replace(/\/\/[^\n]*/g, '')
+
+  it('perlin3 stages floor(p) through vec3<i32> before u32 cast', () => {
+    const m = stripped.match(/fn perlin3\(p:\s*vec3<f32>\)\s*->\s*f32\s*\{([\s\S]*?)\n\}/)
+    expect(m).not.toBeNull()
+    const body = m![1]
+    expect(body).toContain('vec3<i32>(floor(p))')
+    // Outlaw direct float-arithmetic operands inside vec3<u32>(...) — every
+    // corner index must come from an i32 expression. Cheap smoke check: no
+    // `vec3<u32>(i + vec3<f32>` patterns remain.
+    expect(body).not.toMatch(/vec3<u32>\s*\(\s*i\s*\+\s*vec3<f32>/)
+  })
+
+  it('simplex3 stages s through vec3<i32> before u32 cast', () => {
+    const m = stripped.match(/fn simplex3\(v:\s*vec3<f32>\)\s*->\s*f32\s*\{([\s\S]*?)\n\}/)
+    expect(m).not.toBeNull()
+    const body = m![1]
+    expect(body).toContain('vec3<i32>(sF)')
+    // grad3 argument expressions must not embed a direct f32 vec-literal cast.
+    expect(body).not.toMatch(/grad3\s*\(\s*vec3<u32>\s*\(\s*s\s*\+\s*vec3<f32>/)
+  })
+})
+
 function existsSync(p: string): boolean {
   try {
     readFileSync(p)
