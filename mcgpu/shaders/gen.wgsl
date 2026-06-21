@@ -185,7 +185,7 @@ fn main(
     // tectonic: Invert borrow — derive valleys from the SAME noise source that
     // feeds ridges, producing valley belts along zero-crossings of the raw
     // noise. mult<0 sinks terrain where the Invert signal peaks (zero crossings).
-    let valley = tectonicInvert(simplex3(pValley)) * VALLEY_MULT + VALLEY_OFFSET;
+    let valley = tectonicInvert(perlin3(pValley)) * VALLEY_MULT + VALLEY_OFFSET;
     let mountRaw = ridgedFbm(pMount, mount_octaves);
     let mount   = mountRaw * mountRaw * MOUNT_MULT + MOUNT_OFFSET;  // squared for spikier peaks
     var surfaceHeight = TECTONIC_BASE_SURFACE

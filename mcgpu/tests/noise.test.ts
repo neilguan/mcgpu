@@ -84,7 +84,11 @@ describe('bug_hunt_28 — noise hash + gradient table', () => {
     // tests (avalanche mean ~16, uniform gradient distribution stddev < 15).
     // Here we just assert the constants appear in the source — if they
     // don't, someone changed the finalize function without updating tests.
-    const pcgConsts = ['2246822519u', '3266489917u', '374761393u', '668265263u']
+    // bug_hunt_30: hash3 rewritten xxHash-style with H3 accumulation
+    // (golden-ratio fractional + MurmurHash3 fmix32 consts) + 2-round
+    // PCG output avalanche. All multipliers odd → invertible, no
+    // bit-position collapses to 0.
+    const pcgConsts = ['0x9E3779B1u', '0x85EBCA77u', '0xC2B2AE3Du']
     for (const c of pcgConsts) {
       expect(noiseWgsl).toContain(c)
     }
@@ -118,7 +122,7 @@ describe('bug_hunt_28 — noise hash + gradient table', () => {
 
 describe('bug_hunt_29 — f32→u32 cast at negative lattice cells', () => {
   // Player observed chunk-period terrain repetition when walking into -x,-z
-  // territory. Root cause: perlin3 + simplex3 built lattice corner indices as
+  // territory. Root cause: perlin3 built lattice corner indices as
   // `vec3<u32>(i)` where i was a NEGATIVE f32 from floor(p). WGSL spec says
   // f32→u32 of an out-of-range value is implementation-defined; most backends
   // clamp to 0, collapsing every negative-quadrant lattice point to (0,0,0).
@@ -126,9 +130,7 @@ describe('bug_hunt_29 — f32→u32 cast at negative lattice cells', () => {
   // chunk-period terrain in the (-x,-z) quadrant.
   //
   // Fix: stage through i32 (well-defined round-to-nearest for f32 in i32
-  // range) then i32→u32 (well-defined modulo 2^32 wraparound). Structural
-  // test asserts the staging cast exists; runtime behavior verified via the
-  // screenshot-hash debug loop (AGENTS.md).
+  // range) then i32→u32 (well-defined modulo 2^32 wraparound).
   const stripped = noiseWgsl.replace(/\/\/[^\n]*/g, '')
 
   it('perlin3 stages floor(p) through vec3<i32> before u32 cast', () => {
@@ -141,14 +143,30 @@ describe('bug_hunt_29 — f32→u32 cast at negative lattice cells', () => {
     // `vec3<u32>(i + vec3<f32>` patterns remain.
     expect(body).not.toMatch(/vec3<u32>\s*\(\s*i\s*\+\s*vec3<f32>/)
   })
+})
 
-  it('simplex3 stages s through vec3<i32> before u32 cast', () => {
-    const m = stripped.match(/fn simplex3\(v:\s*vec3<f32>\)\s*->\s*f32\s*\{([\s\S]*?)\n\}/)
+describe('bug_hunt_30 — simplex path dropped (single RNG)', () => {
+  // Player asked for from-scratch rewrite of noise "at least the random
+  // parts". Reasoning: the simplex3 Ashima port had no test coverage for
+  // corner-index staging at negative coords (bug_hunt_29 only covered
+  // perlin3's i32 staging). Two RNG paths = two places for bias to hide.
+  // Dropped simplex3 entirely. noise3 now always uses fbm(perlin3).
+  // GEN_FLAG_USE_SIMPLEX bit retained in common.wgsl for back-compat but
+  // is now ignored by noise3.
+  const stripped = noiseWgsl.replace(/\/\/[^\n]*/g, '')
+
+  it('simplex3 function is NOT present in noise.wgsl', () => {
+    expect(stripped).not.toMatch(/\bfn\s+simplex3\b/)
+    expect(stripped).not.toMatch(/simplex3\s*\(/)
+  })
+
+  it('noise3 delegates to fbm without simplex branch', () => {
+    const m = stripped.match(/fn noise3\(p:\s*vec3<f32>,\s*octaves:\s*i32\)\s*->\s*f32\s*\{([\s\S]*?)\n\}/)
     expect(m).not.toBeNull()
     const body = m![1]
-    expect(body).toContain('vec3<i32>(sF)')
-    // grad3 argument expressions must not embed a direct f32 vec-literal cast.
-    expect(body).not.toMatch(/grad3\s*\(\s*vec3<u32>\s*\(\s*s\s*\+\s*vec3<f32>/)
+    expect(body).toMatch(/return\s+fbm\s*\(/)
+    // Must NOT reference simplex anywhere in noise3.
+    expect(body).not.toMatch(/simplex/)
   })
 })
 
