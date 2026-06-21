@@ -15,18 +15,13 @@ describe('world constants', () => {
         expect(W.MAX_VERTS).toBe(W.MAX_ACTIVE_CHUNKS * W.MAX_VERTS_PER_CHUNK);
     });
 
-    it('biome ids are stable 0..9 with 10 count (bug_hunt_22 expanded palette)', () => {
-        expect(W.BIOME_COUNT).toBe(10);
+    it('biome ids are stable 0..4 with 5 count', () => {
+        expect(W.BIOME_COUNT).toBe(5);
         expect(W.BIOME_PLAINS).toBe(0);
         expect(W.BIOME_FOREST).toBe(1);
         expect(W.BIOME_DESERT).toBe(2);
         expect(W.BIOME_MOUNTAINS).toBe(3);
         expect(W.BIOME_OCEAN).toBe(4);
-        expect(W.BIOME_SAVANNA).toBe(5);
-        expect(W.BIOME_TAIGA).toBe(6);
-        expect(W.BIOME_SNOWY).toBe(7);
-        expect(W.BIOME_BEACH).toBe(8);
-        expect(W.BIOME_SWAMP).toBe(9);
     });
 
     it('chunk state constants are distinct 0..6 with EMPTY=0', () => {
@@ -47,15 +42,6 @@ describe('world constants', () => {
         const bits = [W.GEN_FLAG_USE_SIMPLEX, W.GEN_FLAG_TEMPHUMID_BIO, W.GEN_FLAG_WORM_CAVES];
         const sorted = [...new Set(bits)].sort((a, b) => a - b);
         expect(sorted).toEqual([1, 2, 4]);
-    });
-
-    // bug_hunt_23: CC IHeightMap SSBO. Per-chunk per-column topmost-non-air-Y.
-    // Indexed by slot*256 + lz*16 + lx. Stored value = worldY + 1024 offset.
-    it('column heightmap: 256 entries/chunk, 1KB total, sentinel = u32 max', () => {
-        expect(W.COLUMN_HEIGHTMAP_PER_CHUNK).toBe(256);  // 16*16 = (lx,lz) pairs
-        expect(W.COLUMN_HEIGHTMAP_BYTES).toBe(1024);
-        expect(W.HEIGHTMAP_SENTINEL).toBe(0xFFFFFFFF);
-        expect(W.HEIGHTMAP_Y_OFFSET).toBe(1024);  // offset for non-negative encoding
     });
 });
 

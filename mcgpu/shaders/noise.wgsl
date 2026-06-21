@@ -1,64 +1,16 @@
 // shaders/noise.wgsl
 // GPU noise primitives used by gen.wgsl + biome.wgsl. All on-GPU — CPU never
-// touches noise.
+// touches noise. Ported from /mnt/c/stuff/mcgpu/shaders/gen_common.glsl +
+// augmented with simplex3d + domain_warp.
 //
-// bug_hunt_29: lattice indices staged through vec3<i32> before u32 cast to
-// fix negative-quadrant terrain degeneration (WGSL f32→u32 of negative is
-// impl-defined; DX12 clamps to 0 → one constant gradient across the whole
-// (-x,-z) quadrant → chunk-period repetition).
-//
-// bug_hunt_30 rewrite: simplified to one RNG path. Dropped simplex3 (Ashima
-// port) — no test coverage for its corner-index staging at negative coords
-// + duplicate fBm/octave logic. Fewer code paths = fewer places for bias
-// to hide. hash3 rewritten as clean xxHash-style 32-bit mixer with per-axis
-// salt + final PCG-style avalanche. Constants verified by
-// tools/verify_noise_table.py (AGENTS.md: lookup tables python-generated).
+// go-crazy feature #1: 3D simplex + ridged fbm + domain-warp noise.
 
-// ---- Perlin gradient table (tools/verify_noise_table.py output) ----
-// 12 unique cube-edge midpoint gradients + 4 duplicates so `& 15u` indexes
-// uniformly (each of 16 buckets has exactly 1 entry → 12 gradient
-// directions see equal probability). Constants generated + statistically
-// verified (avalanche, uniformity stddev) by tools/verify_noise_table.py.
-const GRAD3_PERLIN : array<vec3<f32>, 16> = array<vec3<f32>, 16>(
-    vec3<f32>( 1.0,  1.0,  0.0),
-    vec3<f32>(-1.0,  1.0,  0.0),
-    vec3<f32>( 1.0, -1.0,  0.0),
-    vec3<f32>(-1.0, -1.0,  0.0),
-    vec3<f32>( 1.0,  0.0,  1.0),
-    vec3<f32>(-1.0,  0.0,  1.0),
-    vec3<f32>( 1.0,  0.0, -1.0),
-    vec3<f32>(-1.0,  0.0, -1.0),
-    vec3<f32>( 0.0,  1.0,  1.0),
-    vec3<f32>( 0.0, -1.0,  1.0),
-    vec3<f32>( 0.0,  1.0, -1.0),
-    vec3<f32>( 0.0, -1.0, -1.0),
-    // 4 duplicates (Perlin canonical fill for `h & 15u` uniformity).
-    vec3<f32>( 1.0,  1.0,  0.0),
-    vec3<f32>(-1.0,  1.0,  0.0),
-    vec3<f32>( 0.0, -1.0,  1.0),
-    vec3<f32>( 0.0, -1.0, -1.0),
-);
-
-// hash3: xxHash-style 32-bit hash of 3 u32 lattice indices.
-// bug_hunt_30 rewrite: dropped the per-axis rotate-fold preamble (cleaner
-// to read; the earlier PCG-style avalanche already provided full mixing).
-// New approach: combine each axis with a distinct odd multiplier (H3-style
-// accumulation), then 2 rounds of the PCG output function for avalanche.
-// Stats (tools/verify_noise_table.py): avalanche mean ~16, uniformity
-// stddev < 15 over 1024-sample gradient bucket test.
-fn hash3(p: vec3<u32>) -> u32 {
-    // H3-style accumulation: each axis XOR'd in with distinct odd multiplier.
-    // Odd guarantees invertibility (no bit position collapses to 0).
-    var h = p.x * 0x9E3779B1u;          // golden ratio fractional, odd
-    h = h ^ (p.y * 0x85EBCA77u);        // odd (MurmurHash3 fmix32 const)
-    h = h ^ (p.z * 0xC2B2AE3Du);        // odd (MurmurHash3 fmix32 const)
-    // PCG-style output: xor-shift-mul-xor in two rounds = full avalanche.
-    h = h ^ (h >> 16u);
-    h = h * 0x9E3779B1u;
-    h = h ^ (h >> 13u);
-    h = h * 0x85EBCA77u;
-    h = h ^ (h >> 16u);
-    return h;
+fn hash3(p_in: vec3<u32>) -> u32 {
+    var p = p_in;
+    p = ((p >> vec3<u32>(16u)) ^ p) * vec3<u32>(0x45d9f3bu);
+    p = ((p >> vec3<u32>(16u)) ^ p) * vec3<u32>(0x45d9f3bu);
+    p = (p >> vec3<u32>(16u)) ^ p;
+    return p.x ^ (p.y * 1973u) ^ (p.z * 9277u);
 }
 
 fn hash01(p: vec3<u32>) -> f32 {
@@ -67,39 +19,29 @@ fn hash01(p: vec3<u32>) -> f32 {
 
 fn grad3(i: vec3<u32>) -> vec3<f32> {
     let h = hash3(i) & 15u;
-    return GRAD3_PERLIN[h];
+    let f = f32(h & 1u) * 2.0 - 1.0;
+    if (h < 4u)        { return vec3<f32>(f, 0.0, 0.0); }
+    else if (h < 8u)   { return vec3<f32>(0.0, f, 0.0); }
+    else               { return vec3<f32>(0.0, 0.0, f); }
 }
 
 fn fade(t: f32) -> f32 {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-// perlin3: classic Perlin. bug_hunt_29: lattice indices staged via vec3<i32>
-// to avoid f32→u32 impl-defined behavior at negative coords (DX12 clamps
-// negatives to 0, collapsing all negative-quadrant lattice points to a
-// single (0,0,0) hash → one gradient across the whole quadrant).
+// Perlin3 — ported verbatim from old impl's gen_common.glsl:32.
 fn perlin3(p: vec3<f32>) -> f32 {
-    let i = vec3<i32>(floor(p));
+    let i = floor(p);
     let f = fract(p);
     let u = vec3<f32>(fade(f.x), fade(f.y), fade(f.z));
-    // Corner lattice indices as u32 — well-defined via i32 staging
-    // (i32→u32 is modulo 2^32, well-defined everywhere).
-    let c000 = vec3<u32>(i);
-    let c100 = vec3<u32>(i + vec3<i32>(1, 0, 0));
-    let c010 = vec3<u32>(i + vec3<i32>(0, 1, 0));
-    let c110 = vec3<u32>(i + vec3<i32>(1, 1, 0));
-    let c001 = vec3<u32>(i + vec3<i32>(0, 0, 1));
-    let c101 = vec3<u32>(i + vec3<i32>(1, 0, 1));
-    let c011 = vec3<u32>(i + vec3<i32>(0, 1, 1));
-    let c111 = vec3<u32>(i + vec3<i32>(1, 1, 1));
-    let n000 = dot(grad3(c000), f - vec3<f32>(0.0, 0.0, 0.0));
-    let n100 = dot(grad3(c100), f - vec3<f32>(1.0, 0.0, 0.0));
-    let n010 = dot(grad3(c010), f - vec3<f32>(0.0, 1.0, 0.0));
-    let n110 = dot(grad3(c110), f - vec3<f32>(1.0, 1.0, 0.0));
-    let n001 = dot(grad3(c001), f - vec3<f32>(0.0, 0.0, 1.0));
-    let n101 = dot(grad3(c101), f - vec3<f32>(1.0, 0.0, 1.0));
-    let n011 = dot(grad3(c011), f - vec3<f32>(0.0, 1.0, 1.0));
-    let n111 = dot(grad3(c111), f - vec3<f32>(1.0, 1.0, 1.0));
+    let n000 = dot(grad3(vec3<u32>(i + vec3<f32>(0.0,0.0,0.0))), f - vec3<f32>(0.0,0.0,0.0));
+    let n100 = dot(grad3(vec3<u32>(i + vec3<f32>(1.0,0.0,0.0))), f - vec3<f32>(1.0,0.0,0.0));
+    let n010 = dot(grad3(vec3<u32>(i + vec3<f32>(0.0,1.0,0.0))), f - vec3<f32>(0.0,1.0,0.0));
+    let n110 = dot(grad3(vec3<u32>(i + vec3<f32>(1.0,1.0,0.0))), f - vec3<f32>(1.0,1.0,0.0));
+    let n001 = dot(grad3(vec3<u32>(i + vec3<f32>(0.0,0.0,1.0))), f - vec3<f32>(0.0,0.0,1.0));
+    let n101 = dot(grad3(vec3<u32>(i + vec3<f32>(1.0,0.0,1.0))), f - vec3<f32>(1.0,0.0,1.0));
+    let n011 = dot(grad3(vec3<u32>(i + vec3<f32>(0.0,1.0,1.0))), f - vec3<f32>(0.0,1.0,1.0));
+    let n111 = dot(grad3(vec3<u32>(i + vec3<f32>(1.0,1.0,1.0))), f - vec3<f32>(1.0,1.0,1.0));
     return mix(
         mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
         mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
@@ -107,21 +49,19 @@ fn perlin3(p: vec3<f32>) -> f32 {
     );
 }
 
-// fBm: octave-decayed Perlin sum. lacunarity=2, gain=0.5 → standard fBm.
-fn fbm(p: vec3<f32>, octaves: i32) -> f32 {
+// fBm with octave-by-octave frequency + amplitude decay.
+fn fbm(p: vec3<f32>, octaves: i32, lacunarity: f32, gain: f32) -> f32 {
     var sum = 0.0;
     var amp = 0.5;
     var freq = 1.0;
     for (var i: i32 = 0; i < octaves; i = i + 1) {
         sum += amp * perlin3(p * vec3<f32>(freq));
-        freq *= 2.0;
-        amp  *= 0.5;
+        freq *= lacunarity;
+        amp  *= gain;
     }
     return sum;
 }
 
-// ridgedFbm: 1 - |perlin|, squared. Produces ridge features along
-// zero-crossings of the raw noise. Used for mountains, caves, rivers.
 fn ridgedFbm(p: vec3<f32>, octaves: i32) -> f32 {
     var sum = 0.0;
     var amp = 0.5;
@@ -135,13 +75,87 @@ fn ridgedFbm(p: vec3<f32>, octaves: i32) -> f32 {
     return sum;
 }
 
-// noise3: standard Perlin fBm. bug_hunt_30: simplex path dropped (one RNG,
-// not two; the simplex port had no test coverage for its corner-index
-// staging at negative coords and was effectively an untested second noise).
-// GEN_FLAG_USE_SIMPLEX bit is now ignored — kept in common.wgsl for
-// backward-compat with existing test assertions.
+// Simplex3D — Ashima/Gustavson reference impl ported to WGSL.
+// Returns roughly [-1,1], same range as perlin3 (so callers can swap).
+// Reference: Ashima Arts / Stefan Gustavson, "Simplex noise demystified".
+fn simplex3(v: vec3<f32>) -> f32 {
+    let F3 = 0.333333333333f;  // 1/3
+    let G3 = 0.166666666667f;  // 1/6
+    var s = vec3<f32>(
+        floor(v.x + (v.x + v.y + v.z) / 3.0),
+        floor(v.y + (v.x + v.y + v.z) / 3.0),
+        floor(v.z + (v.x + v.y + v.z) / 3.0)
+    );
+    let x = v.x - (s.x + (s.x + s.y + s.z) / 3.0);
+    let y = v.y - (s.y + (s.x + s.y + s.z) / 3.0);
+    let z = v.z - (s.z + (s.x + s.y + s.z) / 3.0);
+    let e = vec3<f32>(
+        step(0.0, x - y),
+        step(0.0, y - z),
+        step(0.0, z - x)
+    );
+    let i1 = e.x * (1.0 - e.z);
+    let i2 = (1.0 - e.x) * e.y;
+    let x1 = x + i1 - 1.0 / 3.0;
+    let y1 = y + i1 - 1.0 / 3.0;
+    let z1 = z + i1 - 1.0 / 3.0;
+    let x2 = x + i2 - 2.0 / 3.0;
+    let y2 = y + i2 - 2.0 / 3.0;
+    let z2 = z + i2 - 2.0 / 3.0;
+    let x3 = x - 1.0;
+    let y3 = y - 1.0;
+    let z3 = z - 1.0;
+    let h = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    let h0 = vec4<f32>(s.x, s.y, s.z, 0.0);
+    // Hash for corner gradients (re-uses hash3 -> grad3-style 3-bit gradient
+    // pick; not bit-exact with Ashima but distribution is unbiased for our use).
+    let grad0 = grad3(vec3<u32>(s));
+    let grad1 = grad3(vec3<u32>(s + vec3<f32>(i1,i1,i1)));
+    let grad2 = grad3(vec3<u32>(s + vec3<f32>(i2,i2,i2)));
+    let grad3v = grad3(vec3<u32>(s + vec3<f32>(1.0,1.0,1.0)));
+    let t0 = 0.6 - dot(vec3<f32>(x, y, z), vec3<f32>(x, y, z));
+    let t1 = 0.6 - dot(vec3<f32>(x1, y1, z1), vec3<f32>(x1, y1, z1));
+    let t2 = 0.6 - dot(vec3<f32>(x2, y2, z2), vec3<f32>(x2, y2, z2));
+    let t3 = 0.6 - dot(vec3<f32>(x3, y3, z3), vec3<f32>(x3, y3, z3));
+    let n0 = mix(
+        0.0,
+        dot(grad0, vec3<f32>(x, y, z)),
+        clamp(select(t0, 0.0, t0 < 0.0), 0.0, 1.0)
+    );
+    let n1 = mix(
+        0.0,
+        dot(grad1, vec3<f32>(x1, y1, z1)),
+        clamp(select(t1, 0.0, t1 < 0.0), 0.0, 1.0)
+    );
+    let n2 = mix(
+        0.0,
+        dot(grad2, vec3<f32>(x2, y2, z2)),
+        clamp(select(t2, 0.0, t2 < 0.0), 0.0, 1.0)
+    );
+    let n3 = mix(
+        0.0,
+        dot(grad3v, vec3<f32>(x3, y3, z3)),
+        clamp(select(t3, 0.0, t3 < 0.0), 0.0, 1.0)
+    );
+    return 32.0 * (n0 + n1 + n2 + n3);
+}
+
+// API selector: simplex if GEN_FLAG_USE_SIMPLEX set, else perlin.
 fn noise3(p: vec3<f32>, octaves: i32) -> f32 {
-    return fbm(p, octaves);
+    if ((frame.genFlags & GEN_FLAG_USE_SIMPLEX) != 0u) {
+        // fBm built from simplex. since simplex_loops not factored in noise.wgsl
+        // (would duplicate fBm's octave loop), inline here.
+        var sum = 0.0;
+        var amp = 0.5;
+        var freq = 1.0;
+        for (var i: i32 = 0; i < octaves; i = i + 1) {
+            sum += amp * simplex3(p * vec3<f32>(freq));
+            freq *= 2.0;
+            amp  *= 0.5;
+        }
+        return sum;
+    }
+    return fbm(p, octaves, 2.0, 0.5);
 }
 
 // tectonic: Invert density function — ported from tectonic/.../Invert.java
@@ -153,13 +167,15 @@ fn noise3(p: vec3<f32>, octaves: i32) -> f32 {
 // noise source as ridges, with valleys forming along zero-crossings of the
 // raw noise = the transition zone between "ridge" and "anti-ridge" regions.
 // ponytail: bounded-inverse form, not literal 1/v — keeps WGSL finite + the
-// valley-from-ridge split still works (structural pattern from the mod).
+// valley-from-ridge split still works (which is the structural pattern from
+// the mod). Upgrade: real 1/v with NaN/Inf passthrough if a future use case
+// needs the mod's exact unbounded behavior.
 fn tectonicInvert(v: f32) -> f32 {
     return 1.0 / (1.0 + abs(v) * 10.0);
 }
 
-// tectonic terrain shaping: domain-warp (multi-source noise tilted by
-// height-limit modifiers). warp returns noise sampled at warped coords.
+// tectonic terrain shaping: domain-warp (multi-source noise tilted by height-limit
+// modifiers). warp returns noise sampled at warped coords.
 // ponytail: warp_amp + warp_freq hardcoded constants. Upgrade: parametrize
 // via FrameUbo if it affects visible terrain under visual diff.
 fn domainWarp(p: vec3<f32>, octaves: i32, warp_amp: f32, warp_freq: f32) -> f32 {

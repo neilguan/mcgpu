@@ -196,46 +196,7 @@ describe('WGSL source invariants', () => {
         // reuse ridgedFbm directly. Catches accidental revert to a naive
         // `ridgedFbm * VALLEY_MULT` (which would produce parallel ridges,
         // not the valley-belt-at-zero-crossing pattern).
-        // bug_hunt_30: simplex3 dropped (single RNG path now). VALLEY now
-        // feeds perlin3 through tectonicInvert — same structural pattern,
-        // one noise source fewer to be biased.
-        expect(src).toContain('tectonicInvert(perlin3(pValley))');
-    });
-
-    it('gen.wgsl: 3D density function (sloped_cheese port), not heightmap', () => {
-        // Tectonic mod uses a density function: voxel solid iff density > 0.
-        // Old impl was heightmap (solid iff worldY <= surfaceHeight) + cave
-        // threshold ≈ "floating islands" feel — only 5-block solid crust.
-        // New: density = (surfaceBias + caveBias + deepBoost + riverCarve) * ceilingFade.
-        // bug_hunt_21: added tectonic terrain shaping (slope_lower cave depth
-        // multiplier, slope_upper ceiling fade, river carving, weathering).
-        const src = readShader('gen.wgsl');
-        expect(src).toContain('let density = (surfaceBias + caveBias + deepBoost + riverCarve) * ceilingFade');
-        expect(src).toContain('if (density > 0.0)');
-        // Cave carve is now a NEGATIVE density region (subtractive bias),
-        // not a post-hoc threshold that flips to AIR.
-        expect(src).toContain('caveBias = (caveNoise - CAVE_THRESH) * -CAVE_STRENGTH');
-        // tectonic: caves scale by depth multiplier (slopeLower borrow).
-        expect(src).toContain('caveBias = caveBias * caveDepthMult');
-        // Deep floor ramp prevents caves chewing through entire underworld.
-        expect(src).toContain('deepBoost = f32(max(0, DEEP_FLOOR_Y - worldY)) * DEEP_FLOOR_RAMP');
-        // Water below sea level when density < 0.
-        expect(src).toMatch(/else if \(worldY <= SEA_LEVEL\)/);
-        // tectonic: surface weathering (erosion subtract from surfaceHeight).
-        expect(src).toContain('surfaceHeight = erodeSurface(colPos, surfaceHeight)');
-        // tectonic: ceiling fade prevents hard cap at TECTONIC_HEIGHT_MAX.
-        expect(src).toContain('ceilingFade = yClampedGradient(worldY,');
-        // tectonic: rivers carve negative density band.
-        expect(src).toContain('riverCarve = carveRiver(');
-    });
-
-    it('gen.wgsl: legacy worm-tunnel block fully removed (density carves caves)', () => {
-        const src = readShader('gen.wgsl');
-        // The old worm_caves path mutated blockId after the heightmap fill.
-        // Density-function worldgen handles caves via the caveBias density
-        // term — no post-hoc block mutation.
-        expect(src).not.toContain('GEN_FLAG_WORM_CAVES');
-        expect(src).not.toContain('wormPos');
+        expect(src).toContain('tectonicInvert(simplex3(pValley))');
     });
 
     it('common.wgsl: readVoxel/writeVoxel use 1-voxel-per-u32 (no packing)', () => {

@@ -3,13 +3,10 @@
 import * as C from './camera';
 import * as G from './gpu';
 import * as W from './world';
-import { Engine, TECTONIC_SURFACE_HEADROOM } from './engine';
+import { Engine } from './engine';
 
 const status = document.getElementById('status')!;
 const f3 = document.getElementById('f3')!;
-const loader = document.getElementById('loader')!;
-const loaderFill = loader.querySelector('.fill') as HTMLElement;
-const loaderStatus = loader.querySelector('.status') as HTMLElement;
 
 async function main() {
     const canvas = document.getElementById('gpu') as HTMLCanvasElement;
@@ -23,18 +20,13 @@ async function main() {
     try {
         gpu = await G.initGpu(canvas);
     } catch (e) {
-        // ponytail: loader overlay (z-index 100) hides #status, so surface
-        // the error on the loader itself. User can see it without devtools.
-        loaderFill.style.background = '#e55';
-        loaderStatus.textContent = `GPU init failed: ${e instanceof Error ? e.message : String(e)}`;
+        status.textContent = `GPU init failed: ${e}`;
         console.error(e);
         return;
     }
 
-    const camera = new C.Camera([0, TECTONIC_SURFACE_HEADROOM, 0], 0, -0.3);
+    const camera = new C.Camera([0, 70, 0], 0, -0.3);
     const engine = new Engine(gpu, camera);
-
-    let spawnResolved = false;
 
     // ---- Input ----
     const keysDown = new Set<string>();
@@ -44,43 +36,27 @@ async function main() {
     // ponytail: click canvas → request pointer lock (browser requires user
     // gesture; cannot auto-lock on page load). Esc unlocks. F also toggles.
     canvas.addEventListener('click', () => {
-        if (!mouseLocked) {
-            canvas.requestPointerLock();
-        }
+        if (!mouseLocked) canvas.requestPointerLock();
     });
 
-    // bug_hunt_28: was using Keyboard Lock API (navigator.keyboard.lock) to
-    // capture gameplay keys + dangerous Chrome accelerators (Ctrl+T, Ctrl+D,
-    // Ctrl+W, F5). But lock() requires fullscreen, and in fullscreen Chrome
-    // intercepts Backquote/F3/V etc before the page sees them — debug overlay
-    // keys stopped working entirely. --app mode already suppresses most
-    // accelerators (no tabs, no bookmarks bar), so the only real risk is
-    // Ctrl+W closing the window. Targeted guard below handles just that
-    // without breaking sprint (sprint = any Ctrl, forward = W, and
-    // preventDefault on Ctrl+W still dispatches keydown to keysDown).
     document.addEventListener('keydown', (e) => {
-        keysDown.add(e.code);
-        if (e.ctrlKey && (e.code === 'KeyW' || e.code === 'KeyR' || e.code === 'KeyQ')) {
-            // ponytail: prevent Ctrl+W (close window) / Ctrl+R (reload) /
-            // Ctrl+Q (quit) which are the only dangerous --app accels.
-            // Sprint is on Ctrl, so sprint+W still works — preventDefault
-            // stops the browser action but keydown still fires.
+        // Suppress browser shortcuts while pointer locked so Ctrl+W / Ctrl+D etc.
+        // don't close tab / bookmark / hijack the session.
+        if (mouseLocked && (e.ctrlKey || e.metaKey || e.altKey)) {
             e.preventDefault();
         }
+        keysDown.add(e.code);
         if (e.code === 'KeyF') {
             if (mouseLocked) document.exitPointerLock();
             else canvas.requestPointerLock();
         } else if (e.code === 'F3') {
-            // bug_hunt_28: F3 = MC debug overlay. preventDefault stops
-            // Chrome find-in-page from opening.
+            // ponytail: F3 toggles debug overlay (MC-style). preventDefault so
+            // browser doesn't interpret native F3 (search/find-next).
             e.preventDefault();
-            toggleDebug();
+            f3Visible = !f3Visible;
+            f3.classList.toggle('hidden', !f3Visible);
         }
     });
-    function toggleDebug() {
-        f3Visible = !f3Visible;
-        f3.classList.toggle('hidden', !f3Visible);
-    }
     document.addEventListener('keyup', (e) => {
         keysDown.delete(e.code);
     });
@@ -109,12 +85,12 @@ async function main() {
             // Left click: break.
             const ok = engine.breakBlock();
             if (ok) console.log(`[break] OK @ f${engine.frameCounter}`);
-            else console.log(`[break] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadbacks.size}`);
+            else console.log(`[break] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadback !== null}`);
         } else if (e.button === 2) {
             // Right click: place current hotbar block.
             const ok = engine.placeBlock(W.HOTBAR[hotbarSlot]);
             if (ok) console.log(`[place ${W.HOTBAR[hotbarSlot]}] OK @ f${engine.frameCounter}`);
-            else console.log(`[place] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadbacks.size}`);
+            else console.log(`[place] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadback !== null}`);
         }
     });
 
@@ -138,10 +114,6 @@ async function main() {
     });
 
     function translateInput(): C.InputState {
-        // Vanilla MC creative-fly mapping: Space=up, Shift=down. Sprint moved
-        // to Ctrl (vanilla walk-sprint). bug_hunt_14 caveat: Ctrl+W guard is
-        // theater in Chrome --app (OS closes window regardless); accept risk
-        // until native window ships.
         return {
             fwd:    keysDown.has('KeyW'),
             back:   keysDown.has('KeyS'),
@@ -193,47 +165,8 @@ async function main() {
         const dt = Math.min(0.1, (now - lastT) / 1000);
         updateFps(now);
         lastT = now;
-
-        // Drive engine every frame — GPU chunk gen + mesh happens here even
-        // while loader is visible (player isn't controlling camera yet).
         camera.step(translateInput(), dt);
         engine.renderFrame();
-
-        if (!spawnResolved) {
-            // Update loader progress = % of inner-core chunks meshed (full cube
-            // is too slow to wait for — ponytail: spawn on small core, outer
-            // chunks fill in after player drops).
-            const target = engine.spawnTargetInnerCore();
-            const meshed = engine.countState(W.CS_MESHED) + engine.countState(W.CS_DIRTY);
-            const pct = target > 0 ? Math.min(100, Math.floor((meshed / target) * 100)) : 0;
-            loaderFill.style.width = pct + '%';
-            if (pct >= 100) {
-                const n = engine.cpuVoxels.size;
-                const inflight = engine.pendingReadbacks.size;
-                loaderFill.style.background = '#6cc';
-                loaderStatus.textContent =
-                    `${meshed}/${target} chunks · mirror ${n}${inflight ? ` (${inflight} in-flight)` : ''}`;
-            } else {
-                loaderStatus.textContent =
-                    `${meshed}/${target} chunks meshed · ${pct}%`;
-            }
-
-            // Spawn as soon as inner core is meshed + CPU mirror has any solid.
-            if (meshed >= target) {
-                // bug_hunt_23: try heightmap SSBO fast-path first (1KB/chunk
-                // readback). Falls back to voxel mirror if heightmap empty.
-                const spawnYHM = engine.findSpawnYFromHeightmap(camera.pos[0], camera.pos[2], 2);
-                const spawnY = spawnYHM ?? engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
-                if (spawnY !== null) {
-                    // +1 = stand on top of highest block (eye at top-block Y + 1).
-                    camera.pos = [camera.pos[0], spawnY + 1, camera.pos[2]];
-                    spawnResolved = true;
-                    engine.playerSpawned = true;  // CubicChunks borrow: anchor Y to player now
-                    loader.classList.add('hidden');
-                    console.log(`[spawn] resolved y=${spawnY + 1}, ${meshed} chunks ready${spawnYHM !== null ? ' [heightmap]' : ' [voxel mirror]'}`);
-                }
-            }
-        }
 
         if (f3Visible) {
             const f = camera.forward();
@@ -253,7 +186,7 @@ async function main() {
                 `pitch: ${(camera.pitch * 180 / Math.PI).toFixed(1)}°\n` +
                 `fwd: ${f[0].toFixed(3)} ${f[1].toFixed(3)} ${f[2].toFixed(3)}\n` +
                 `alloc: ${engine.cm.coordToHandle.size}  gen:${p.genChunks} mesh:${p.meshChunks} active:${p.activeChunks}\n` +
-                `mirror: ${engine.cpuVoxels.size} cpu voxels (${engine.pendingReadbacks.size} readbacks in-flight)\n` +
+                `mirror: ${engine.cpuVoxels.size} cpu voxels (1 readback/${engine.pendingReadback !== null ? 'in-flight' : 'idle'})\n` +
                 `draw: ${p.drawCalls} calls, ~${(p.drawVerts / 1000).toFixed(0)}k verts (cap)\n` +
                 `cpu: ${ms(p.cpuFrameUs)} (alloc ${ms(p.allocUs)} jobL ${ms(p.jobListUs)} up ${ms(p.uploadUs)} bg ${ms(p.bindGroupUs)} ubo ${ms(p.uboUs)} enc ${ms(p.encodeUs)} sub ${ms(p.submitUs)})\n` +
                 `hotbar[${hotbarSlot}]: ${W.HOTBAR[hotbarSlot]}`;

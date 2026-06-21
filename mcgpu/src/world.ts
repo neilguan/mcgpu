@@ -11,17 +11,18 @@
 export const CHUNK_DIM = 16;
 export const CHUNK_VOL = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
-// ponytail: WebGPU maxBufferSize cap on RTX 3060 DX12 = 1GiB (=1073741824).
-//   MAX_CHUNKS (voxel arena) = 8192 * 4096 * 1B = 32MB  (cheap)
-//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 2873 * 16384 verts * 20B = 941MB (≤ 1GiB)
-// MAX_ACTIVE_CHUNKS matches worst-case full-cube alloc count for r=6 dy=17
-// ((2*6+1)^2 * 17 = 2873) so job-list + drawBuf + vertex SSBO never overflow.
-// bug_hunt_4: MAX_VERTS_PER_CHUNK=16384 (2730 faces — covers surface chunks).
-// bug_hunt_17: was r=8 dy=17 = 4913 chunks * 16384 * 20 = 1.6GiB → adapter
-// rejects requestDevice (cap 1GiB). Shrunk horizontal radius (8→6) to fit
-// under cap while keeping vpc=16384 (no overflow regression) + 17 vertical.
-export const MAX_CHUNKS = 8192;
-export const MAX_ACTIVE_CHUNKS = 2873;
+// ponytail: WebGPU maxBufferSize cap on RTX 3060 = 1GB. Budget:
+//   2048 chunks * 4096 voxels * 1B = 8MB voxel arena
+//   2048 * 16384 verts * 20B = 671MB vertex SSBO  (under 1GB cap)
+// bug_hunt_4: MAX_VERTS_PER_CHUNK was 4096 (=682 exposed faces max). Most
+// surface chunks have 1000+ exposed faces → overflow check `if (prevVerts+6 >
+// MAX_VERTS_PER_CHUNK) continue` silently skipped vertexSSBO writes for late
+// faces BUT atomicAdd already incremented the counter → finalize drew 4096
+// verts where many slots had stale/garbage data → "invisible blocks."
+// Fix: raise vpc to 16384 (2730 faces budget — comfortably covers surface
+// chunks); drop MAX_CHUNKS to 2048 (render r=8 needs 1445, fits with headroom).
+export const MAX_CHUNKS = 2048;
+export const MAX_ACTIVE_CHUNKS = 2048;
 export const MAX_VERTS_PER_CHUNK = 16384;
 export const MAX_VERTS = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 
@@ -41,24 +42,7 @@ export const BIOME_FOREST    = 1;
 export const BIOME_DESERT    = 2;
 export const BIOME_MOUNTAINS = 3;
 export const BIOME_OCEAN     = 4;
-// bug_hunt_22: expanded palette (savanna/taiga/snowy/beach/swamp) for
-// "good world generation" ask. Must mirror shaders/common.wgsl exactly.
-export const BIOME_SAVANNA   = 5;
-export const BIOME_TAIGA     = 6;
-export const BIOME_SNOWY     = 7;
-export const BIOME_BEACH     = 8;
-export const BIOME_SWAMP     = 9;
-export const BIOME_COUNT     = 10;
-
-// CC: IHeightMap borrow — per-chunk per-column topmost-non-transparent-Y.
-// Indexed by slot * 256 + (lz * 16 + lx). Stored value = worldY + 1024 (u32
-// non-negative encoding). HEIGHTMAP_SENTINEL = no solid in column at all.
-// bug_hunt_23: spawn resolution reads this SSBO (1KB/chunk) instead of
-// cpuVoxels mirror (16KB/chunk).
-export const COLUMN_HEIGHTMAP_PER_CHUNK = 256;  // 16*16 = (lx,lz) pairs
-export const COLUMN_HEIGHTMAP_BYTES = COLUMN_HEIGHTMAP_PER_CHUNK * 4;
-export const HEIGHTMAP_SENTINEL = 0xFFFFFFFF;
-export const HEIGHTMAP_Y_OFFSET = 1024;
+export const BIOME_COUNT     = 5;
 
 // Block ids (must match common.wgsl BLOCK_* and src/blocks.json)
 export const BLOCK_AIR     = 0;

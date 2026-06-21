@@ -49,26 +49,21 @@ class Source:
 # - Offsets mostly 0; VALLEY has small +offset since Invert tends negative.
 # - Octaves pragmatic: CONT needs more octaves (slow-varying) for self-
 #   similarity, MOUNT only needs 1-2 (sharp features shouldn't blur).
-#
-# bug_hunt_27: prior table produced "mostly flat with little bumps" terrain.
-# Root cause: frequencies too low (CONT cycle 800 blocks, render r=6 sees
-# only 1/4 cycle) + fBm typical amplitude ~0.66 (not 1.0) halved variation +
-# MOUNT squared killed most peak volume. Fix: bump frequencies 3-5x so
-# cycles are 80-200 blocks (visible in r=6 render radius) + amplitudes 2x
-# for dramatic terrain. Tuned empirically against fBm real-output range.
 SOURCES: list[Source] = [
-    Source("CONT",   freq=0.00500, octaves=4, mult=60.0,  offset=0.0,
-           rationale="continents; bump freq 5x so 200-block cycle visible in r=6"),
-    Source("ELEV",   freq=0.01500, octaves=5, mult=28.0,  offset=0.0,
-           rationale="elevation; 66-block cycle, 2x prior amp"),
-    Source("HILL",   freq=0.04000, octaves=3, mult=12.0,   offset=0.0,
-           rationale="local hills; 25-block cycle for small bumps"),
-    Source("RIDGE",  freq=0.01000, octaves=4, mult=110.0,  offset=0.0,
-           rationale="sharp mountain spines; 100-block cycle, bigger amp"),
-    Source("VALLEY", freq=0.01000, octaves=4, mult=-30.0,  offset=-10.0,
-           rationale="tectonic Invert of ridge noise; 2x amp for deep valleys"),
-    Source("MOUNT",  freq=0.00800, octaves=2, mult=120.0,  offset=0.0,
-           rationale="rare extreme peaks; squared still rare, gives 100-block mountains when fires"),
+    Source("CONT",   freq=0.00125, octaves=4, mult=32.0,  offset=0.0,
+           rationale="wide continents; same freq as prior cont noise"),
+    Source("ELEV",   freq=0.0060,  octaves=5, mult=14.0,  offset=0.0,
+           rationale="mid-frequency rolling elevation"),
+    Source("HILL",   freq=0.0200,  octaves=3, mult=6.0,   offset=0.0,
+           rationale="local hills around surface"),
+    Source("RIDGE",  freq=0.0030,  octaves=4, mult=70.0,  offset=0.0,
+           rationale="sharp mountain spines via ridgedFbm; range ~[0,1]"),
+    Source("VALLEY", freq=0.0030,  octaves=4, mult=-18.0,  offset=-8.0,
+           rationale="tectonic Invert of ridge noise: carves valleys where "
+                     "ridges would otherwise form; -mult sinks, +offset "
+                     "rebases surface above sea-level"),
+    Source("MOUNT",  freq=0.0025,  octaves=2, mult=80.0,  offset=0.0,
+           rationale="rare extreme peaks (mountain mod's height ceiling)"),
 ]
 
 # Height limit modifier — borrowed from SetHeightLimitsModifier.

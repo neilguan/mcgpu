@@ -12,24 +12,11 @@
           background: rgba(0,0,0,0.6); padding: 6px 8px; border-radius: 3px;
           white-space: pre; pointer-events: none; }
     #f3.hidden { display: none; }
-    /* World-gen loading overlay. Visible until chunks generate + spawn resolves. */
-    #loader { position: fixed; inset: 0; display: flex; flex-direction: column;
-              align-items: center; justify-content: center; gap: 20px;
-              background: #1a1a1a; color: #ddd; font: 16px monospace; z-index: 100; }
-    #loader.hidden { display: none; }
-    #loader h1 { margin: 0; font-size: 28px; font-weight: normal; color: #6c9; }
-    #loader .bar { width: 320px; height: 12px; background: #333; border-radius: 6px;
-                   overflow: hidden; border: 1px solid #555; }
-    #loader .fill { height: 100%; background: #6c9; transition: width 0.2s; }
-    #loader .status { font-size: 12px; color: #999; }
-    /* MC-vanilla crosshair. bug_hunt_25: was mix-blend-mode: difference —
-       doesn't composite against WebGPU canvas (separate GPU compositor layer).
-       Crosshair invisible while window focused (canvas covers it), visible
-       only unfocused (DOM overlay redraws). Solid white + drop-shadow for
-       contrast on any backdrop. */
+    /* MC-vanilla crosshair. mix-blend-mode: difference flips pixel color so the
+       plus is visible on any backdrop (white on black, black on white). No JS. */
     #crosshair { position: fixed; left: 50%; top: 50%; width: 22px; height: 22px;
                  margin: -11px 0 0 -11px; pointer-events: none;
-                 filter: drop-shadow(0 0 1px #000); }
+                 mix-blend-mode: difference; }
     #crosshair::before, #crosshair::after { content: ''; position: absolute;
                  background: #fff; }
     #crosshair::before { left: 3px; right: 3px; top: 10px; height: 2px; }
@@ -37,11 +24,6 @@
   </style>
 </head>
 <body>
-  <div id="loader">
-    <h1>Generating world…</h1>
-    <div class="bar"><div class="fill" style="width: 0%"></div></div>
-    <div class="status">Allocating chunks…</div>
-  </div>
   <canvas id="gpu"></canvas>
   <div id="crosshair"></div>
   <pre id="status"></pre>
