@@ -36,5 +36,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     drawBuf.cmds[slot].vertexCount   = vcount;
     drawBuf.cmds[slot].instanceCount = 1u;
     drawBuf.cmds[slot].firstVertex   = ci.vertexOffset;
-    drawBuf.cmds[slot].firstInstance = 0u;
+    drawBuf.cmds[slot].firstInstance = chunkIdx;  // bug_hunt_54: vert reads via @builtin(instance_index)
 }

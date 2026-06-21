@@ -105,7 +105,7 @@ struct ChunkVertex {
     z: i32,
     packed_uv_face: u32,  // bug_hunt_50: u16 UV u + u16 UV v
     light: u32,           // bug_hunt_53: sky:4 | face:3 | blockId:8 (ao moved to frag)
-    chunkIdx: u32,        // bug_hunt_53: owning chunk handle for frag-stage voxelArena lookup
+    // bug_hunt_54: owning chunk handle flows via DrawCmd.firstInstance + @builtin(instance_index), not stored per-vert.
 };
 
 @group(0) @binding(2) var<storage, read_write> vertexSSBO: array<ChunkVertex>;

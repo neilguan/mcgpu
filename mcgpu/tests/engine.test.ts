@@ -12,11 +12,11 @@ describe('engine constants', () => {
         expect(GEN_FLAGS_DEFAULT & W.GEN_FLAG_WORM_CAVES).not.toBe(0);
     });
 
-    it('RENDER_RADIUS = 9, RENDER_RADIUS_Y = 7 (fits 2GiB after bug_hunt_53)', () => {
-        // bug_hunt_53: ChunkVertex 20→24B shrank pool 6553→5461. ry=8→7 keeps
-        // cube (19·15·19=5415) ≤ 5461. Was 8 prior to per-frag AO addition.
+    it('RENDER_RADIUS = 9, RENDER_RADIUS_Y = 8 (bug_hunt_54: chunkIdx→instance_index frees 4B/vert)', () => {
+        // bug_hunt_53: was 24B vert → ry 7 (cap 5461). bug_hunt_54: chunkIdx
+        // via DrawCmd.firstInstance, struct back to 20B → cap 6553, ry 8.
         expect(RENDER_RADIUS).toBe(9);
-        expect(RENDER_RADIUS_Y).toBe(7);
+        expect(RENDER_RADIUS_Y).toBe(8);
     });
 
     it('MAX_ACTIVE_CHUNKS exactly fits render cube (no hysteresis margin)', () => {

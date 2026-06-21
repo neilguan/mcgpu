@@ -110,7 +110,7 @@ fn sampleVoxelOrNeighbor(ci: ChunkInfo, lp: vec3<i32>, offset: vec3<i32>) -> u32
     return readVoxel(nc.slot, vec3<u32>(u32(cx), u32(cy), u32(cz)));
 }
 
-fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, blockId: u32, chunkIdx: u32) -> ChunkVertex {
+fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, blockId: u32) -> ChunkVertex {
     var v: ChunkVertex;
     v.x = world_pos.x;
     v.y = world_pos.y;
@@ -130,8 +130,7 @@ fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, blockId: u32, chun
         (15u)                            // skylight 0..15 (full bright until sky pass)
       | ((face    & 0x7u)  << 4u)
       | ((blockId & 0xFFu) << 7u);
-    // bug_hunt_53: chunkIdx lets frag look up owning chunk in voxelArenaRO.
-    v.chunkIdx = chunkIdx;
+    // bug_hunt_54: chunkIdx passed via DrawCmd.firstInstance (not stored per-vert).
     return v;
 }
 
@@ -301,7 +300,7 @@ fn main(
                     sv = f32(w);
                 }
                 let uv = vec2<f32>(base_uv.x * su, base_uv.y * sv);
-                corners[c] = packVertex(wpos, uv, f, blockId, chunkIdx);
+                corners[c] = packVertex(wpos, uv, f, blockId);
             }
 
             // AtomicAdd 6 verts (2 tris).

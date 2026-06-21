@@ -85,8 +85,15 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
             `vertexSSBO needs ${vertexSSBOBytes} bytes but adapter maxStorageBufferBindingSize=${al.maxStorageBufferBindingSize}. ` +
             `Lower MAX_ACTIVE_CHUNKS (currently ${W.MAX_ACTIVE_CHUNKS}) in src/world.ts.`);
     }
+    // bug_hunt_54: indirect-first-instance required for DrawCmd.firstInstance != 0
+    // (chunkIdx flows via firstInstance → @builtin(instance_index)). Core spec
+    // guarantees firstInstance=0 only; non-zero needs this feature.
+    const hasIndirectFirstInstance = adapter.features.has('indirect-first-instance');
+    if (!hasIndirectFirstInstance) {
+        console.warn('[gpu] adapter lacks "indirect-first-instance" feature — chunkIdx via firstInstance will fail.');
+    }
     const device = await adapter.requestDevice({
-        requiredFeatures: [],
+        requiredFeatures: hasIndirectFirstInstance ? ['indirect-first-instance'] : [],
         requiredLimits: {
             // vertexSSBO (~2GiB) is bound as storage in mesh pass; bump cap.
             maxStorageBufferBindingSize: vertexSSBOBytes,

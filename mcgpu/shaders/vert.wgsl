@@ -2,9 +2,13 @@
 // Vertex shader: unpacks ChunkVertex and projects to clip space.
 // Ported from /mnt/c/stuff/mcgpu/shaders/passthrough.vert.glsl.
 // VsOut struct declared in common.wgsl (shared with frag.wgsl).
+// bug_hunt_54: chunkIdx from DrawCmd.firstInstance via @builtin(instance_index).
 
 @vertex
-fn main(@builtin(vertex_index) vi: u32) -> VsOut {
+fn main(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32,
+) -> VsOut {
     let vert = vertexSSBOView[vi];
 
     let worldPos = vec3<f32>(f32(vert.x), f32(vert.y), f32(vert.z));
@@ -29,6 +33,6 @@ fn main(@builtin(vertex_index) vi: u32) -> VsOut {
     out.worldPos = worldPos;
     out.normal = faceNormal(face);
     out.light = vert.light;
-    out.chunkIdx = vert.chunkIdx;
+    out.chunkIdx = ii;  // bug_hunt_54: from DrawCmd.firstInstance
     return out;
 }

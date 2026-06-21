@@ -277,72 +277,85 @@ describe('bug_hunt_50: packed_uv_face uses u16 UV (max 256), not u8 (max 1.0)', 
     });
 });
 
-// bug_hunt_53: per-fragment AO. Move AO computation from mesh (baked per-vertex)
-// to frag (computed per-pixel using voxelArena + chunkIdx). Drops AO from
-// packed_uv_face/light layout; adds chunkIdx field to ChunkVertex (20→24B).
+// bug_hunt_53: per-fragment AO. AO computed per-pixel in frag using voxelArena.
+// bug_hunt_54: chunkIdx moved from ChunkVertex field to @builtin(instance_index).
+// DrawCmd.firstInstance carries chunkIdx; vert reads it, passes to frag.
 describe('bug_hunt_53: per-fragment AO via voxelArenaRO + chunkIdx', () => {
     const meshSrc = readFileSync(join(SHADERS, 'mesh.wgsl'), 'utf8');
     const fragSrc = readFileSync(join(SHADERS, 'frag.wgsl'), 'utf8');
     const vertSrc = readFileSync(join(SHADERS, 'vert.wgsl'), 'utf8');
     const commonSrc = readFileSync(join(SHADERS, 'common.wgsl'), 'utf8');
-
-    it('mesh.wgsl writes chunkIdx into ChunkVertex (new field, not ao)', () => {
-        // packVertex writes a chunkIdx field. Source pattern: v.chunkIdx = ...
-        expect(meshSrc).toMatch(/v\.chunkIdx\s*=/);
-    });
+    const finalizeSrc = readFileSync(join(SHADERS, 'finalize.wgsl'), 'utf8');
 
     it('mesh.wgsl no longer bakes AO into packed_uv_face (drops ao from light field)', () => {
         // Old layout: light = sky:4 | face:3 | ao:4 | blockId:8
         // New layout: light = sky:4 | face:3 | blockId:8 (ao removed, computed in frag)
-        // Require ao NO LONGER appears in light packing.
         expect(meshSrc).not.toMatch(/ao\s*&\s*0xFu.*<<\s*7u/);
         expect(meshSrc).not.toMatch(/<<\s*7u.*ao/);
     });
 
-    it('common.wgsl: ChunkVertex struct has 6 u32 fields including chunkIdx', () => {
-        // struct body should contain chunkIdx declaration.
+    it('common.wgsl: ChunkVertex struct 5 u32 (chunkIdx moved to instance_index)', () => {
+        // bug_hunt_54: chunkIdx removed from ChunkVertex (was 6 u32, now 5).
         const start = commonSrc.indexOf('struct ChunkVertex');
         expect(start).toBeGreaterThan(-1);
         const end = commonSrc.indexOf('};', start);
         const structBody = commonSrc.substring(start, end);
-        expect(structBody).toContain('chunkIdx');
-        // Count fields — should be 6 (x, y, z, packed_uv_face, light, chunkIdx).
+        expect(structBody).not.toContain('chunkIdx');
         const fields = structBody.match(/^\s*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*[a-z]/gm) || [];
-        expect(fields.length).toBe(6);
+        expect(fields.length).toBe(5);
     });
 
-    it('common.wgsl: AO_OFFSETS + FACE_DIR + cornerAO moved here (shared mesh+frag)', () => {
-        // bug_hunt_53: frag.wgsl needs AO_OFFSETS + FACE_DIR + cornerAO to compute
-        // per-frag AO. These consts live in mesh.wgsl currently; move to common.
+    it('common.wgsl: Ao_OFFSETS + FACE_DIR + cornerAO in common (shared mesh+frag)', () => {
         expect(commonSrc).toContain('AO_OFFSETS');
         expect(commonSrc).toContain('cornerAO');
     });
 
     it('common.wgsl: voxelArenaRO (read-only) declared for FRAGMENT stage', () => {
-        // New binding 13: read-only voxelArena for fragment shader.
         expect(commonSrc).toMatch(/@group\(0\)\s*@binding\(13\)\s*var<storage,\s*read>\s*voxelArenaRO/);
     });
 
     it('common.wgsl: chunkTableRO (read-only) declared for FRAGMENT stage', () => {
-        // New binding 14: read-only chunkTable for fragment shader to look up
-        // the slot for a given chunkIdx.
         expect(commonSrc).toMatch(/@group\(0\)\s*@binding\(14\)\s*var<storage,\s*read>\s*chunkTableRO/);
     });
 
     it('frag.wgsl: per-fragment AO function samples voxelArenaRO via chunkIdx', () => {
-        // Frag has a per-frag AO computation function or inline code that:
-        // 1. Looks up chunk slot via chunkTableRO[chunkIdx].slot
-        // 2. Samples voxelArenaRO for occluder cubes
-        // 3. Calls cornerAO + bilinear interp
         expect(fragSrc).toMatch(/chunkTableRO|voxelArenaRO/);
         expect(fragSrc).toContain('cornerAO');
     });
 
-    it('vert.wgsl: passes chunkIdx to frag via new VsOut flat field', () => {
+    it('vert.wgsl: receives chunkIdx via @builtin(instance_index)', () => {
+        expect(vertSrc).toMatch(/@builtin\(instance_index\)/);
+    });
+
+    it('vert.wgsl: passes chunkIdx to frag via VsOut flat field', () => {
         expect(vertSrc).toMatch(/out\.chunkIdx\s*=/);
     });
 
     it('frag.wgsl: receives chunkIdx (flat) and uses it for AO lookup', () => {
         expect(fragSrc).toMatch(/in\.chunkIdx/);
+    });
+
+    it('finalize.wgsl: writes firstInstance = chunkIdx per DrawCmd', () => {
+        // bug_hunt_54: DrawCmd.firstInstance carries chunkIdx. Was 0u, now
+        // chunkIdx so vert shader can look up owning chunk in voxelArenaRO.
+        expect(finalizeSrc).toMatch(/firstInstance\s*=\s*chunkIdx/);
+    });
+
+    it('mesh.wgsl: packVertex no longer takes chunkIdx parameter', () => {
+        // bug_hunt_54: packVertex signature drops chunkIdx (passes via instance).
+        const m = meshSrc.match(/fn packVertex\([^)]*\)/);
+        expect(m).toBeTruthy();
+        expect(m![0]).not.toContain('chunkIdx');
+    });
+
+    it('mesh.wgsl: packVertex call site no longer passes chunkIdx arg', () => {
+        // Old call: packVertex(wpos, uv, f, blockId, chunkIdx)
+        // New call: packVertex(wpos, uv, f, blockId)
+        const m = meshSrc.match(/packVertex\([^)]+\)/g) || [];
+        expect(m.length).toBeGreaterThan(0);
+        for (const call of m) {
+            if (call.startsWith('fn ')) { continue; }
+            expect(call).not.toContain('chunkIdx');
+        }
     });
 });
