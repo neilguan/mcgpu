@@ -1,238 +1,214 @@
 #!/usr/bin/env python3
-"""Verify face geometry constants for the cube mesher.
-
-For each of the 6 faces, checks:
-  - Winding: that u_axis x v_axis == normal (CCW from outside the cube).
-  - UV corner ordering maps (0,0) to anchor and goes CCW.
-  - World positions of corners are within [0..1]^3.
-  - AO sample offsets neighbor the corner voxel on the +n side of the face.
-
-Renders an ASCII cube so we can eyeball orientation. Also emits the GLSL
-constant block if any of the checks diverge from what we actually have in
-shaders/mesh.comp.glsl (run with --diff to see that).
-
-Pure numpy linear algebra - no hand-coded constants.
 """
+verify_face_geometry.py
+Generates the FACE_CORNERS (24 vec3) and AO_OFFSETS (72 vec3) lookup tables
+for mesh.wgsl from geometric first principles.
 
+Per AGENTS.md mandate: linear algebra / lookup tables MUST be Python-generated,
+not hand-reasoned. Output is WGSL syntax ready to paste into mesh.wgsl.
+
+Algorithm:
+- FACE_DIR[6] = 6 unit-axis normals.
+- For each face F with direction D:
+    - The 2 axes perpendicular to D are the *tangent* axes.
+    - FACE_CORNERS = 4 corner vertices of the face quad, CCW from outside.
+      'Outside' = looking back along -D axis. Corner=(D_axis=±1, tangents∈{0,1}).
+    - For each corner vertex V, the 3 AO occluder cubes are the 3 cubes that:
+        (a) share the corner vertex V,
+        (b) are on the outside-face side (have component == D on D's axis, i.e.
+            they are at +1 along D from the source voxel lp),
+        (c) are NOT the face-neighbor cube directly across the face
+            (which is known AIR after the mesher's cull test).
+      The 3 surviving cubes = 2 edge-neighbors + 1 diagonal.
+
+Conventions:
+- Cube center at integer (x,y,z) spans [x,x+1]×[y,y+1]×[z,z+1]. So vertex (1,1,0)
+  is shared by the 8 cubes at positions (0..1, 0..1, 0..-1) etc.
+- AO_OFFSETS give cube positions *relative to lp* (the source voxel).
+
+Run:
+    python3 tools/verify_face_geometry.py
+"""
+import itertools
 import numpy as np
-import sys
-from itertools import product
 
-I, J, K = np.eye(3, dtype=int)  # x,y,z unit vectors
-
-# Face definition: name, normal, anchor, u_axis, v_axis.
-# anchor is the corner of the voxel that sits on the +normal face (or origin
-# for the -normal faces). u_axis x v_axis must equal normal.
-FACES = [
-    ("+X", I, I, J, K),
-    ("-X", -I, np.zeros(3, dtype=int), K, J),
-    ("+Y", J, J, K, I),
-    ("-Y", -J, np.zeros(3, dtype=int), I, K),
-    ("+Z", K, K, I, J),
-    ("-Z", -K, np.zeros(3, dtype=int), J, I),
+# Face enum (must match common.wgsl faceNormal):
+#   0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+FACE_DIRS = [
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, 1),
+    (0, 0, -1),
 ]
-
-# 4 corners by UV from 0..3, CCW around the face, matching what mesher emits.
-CORNER_UV = [(0, 0), (1, 0), (1, 1), (0, 1)]
+FACE_NAMES = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
 
 
-def cross(a, b):
-    return np.cross(a, b).astype(int)
+def tangent_axes(D):
+    """Return the 2 axis indices perpendicular to D."""
+    axis = next(i for i, c in enumerate(D) if c != 0)
+    return [a for a in range(3) if a != axis]
 
 
-def corner_pos(anchor, u, v, cu, cv):
-    return anchor + cu * u + cv * v
+def face_corners_ccw(D):
+    """4 corner vertices of the face quad with normal D, CCW viewed from outside.
+
+    Outside = looking back along -D. For a +X face, +Y is up, +Z is to the LEFT
+    when looking from +X back (right-handed coord system).
+
+    Returns 4 vertices of form: D's axis = sign(D), other 2 axes ∈ {0,1}.
+    """
+    axis = next(i for i, c in enumerate(D) if c != 0)
+    t1, t2 = tangent_axes(D)
+    s = D[axis]  # +1 or -1
+
+    # Build corner vertex: component on D-axis = sign(D); tangents ∈ {0,1}
+    # Ordering: CCW from outside (looking back along -D).
+    # Right-handed: outside view has +t1 up, +t2 to the LEFT.
+    # CCW from outside: top-right, top-left, bottom-left, bottom-right
+    # = (t1=1, t2=0), (t1=1, t2=1), (t1=0, t2=1), (t1=0, t2=0)
+    order = [(1, 0), (1, 1), (0, 1), (0, 0)]
+
+    corners = []
+    for c1, c2 in order:
+        v = [0, 0, 0]
+        v[axis] = s
+        v[t1] = c1
+        v[t2] = c2
+        corners.append(tuple(v))
+    return corners
 
 
-def ao_offsets(anchor, u, v, cu, cv):
-    """Three neighbor voxels adjacent to the corner (on the face plane)."""
-    du = +1 if cu == 0 else -1  # step away from corner along u
-    dv = +1 if cv == 0 else -1
-    s1 = anchor + du * u
-    s2 = anchor + dv * v
-    corner = anchor + du * u + dv * v
-    return s1, s2, corner
+def ao_offsets_for_corner(D, corner):
+    """3 AO occluder cubes for a face with normal D at a given corner vertex.
 
+    Args:
+        D: face direction (unit axis vector with one ±1 component).
+        corner: 3-tuple, the corner vertex position relative to lp.
+            Has D's axis set to sign(D), other 2 ∈ {0,1}.
 
-def v3(v):
-    return f"ivec3({v[0]},{v[1]},{v[2]})"
+    Returns: list of 3 cube positions relative to lp.
+    """
+    axis = next(i for i, c in enumerate(D) if c != 0)
+    t1, t2 = tangent_axes(D)
 
+    # The 8 cubes that share vertex `corner` are at positions
+    # corner + delta where delta components ∈ {-1, 0}.
+    # (Because cube at integer p spans [p, p+1]; vertex at corner is its
+    #  low corner. Cubes containing it are at corner - {0 or 1} per axis.)
+    deltas = list(itertools.product({0, -1}, repeat=3))
 
-def check_face(idx, name, normal, anchor, u, v):
-    issues = []
-    # Winding: u x v must equal normal.
-    w = cross(u, v)
-    if not np.array_equal(w, normal):
-        issues.append(f"WINDING: u x v = {w} but normal = {normal}")
-    # Each corner must lie in [0..1]^3.
-    for cu, cv in CORNER_UV:
-        p = corner_pos(anchor, u, v, cu, cv)
-        if not np.all((p >= 0) & (p <= 1)):
-            issues.append(f"  corner uv=({cu},{cv}) pos={p} out of [0,1]^3")
-    # AO samples must be the three voxels adjacent to the corner on +n side.
-    for cu, cv in CORNER_UV:
-        s1, s2, cc = ao_offsets(anchor, u, v, cu, cv)
-        # Each sample must be the corner shifted by one unit along the face plane.
-        c = corner_pos(anchor, u, v, cu, cv)
-        # The AO samples should be reachable from corner c by stepping into
-        # the face plane (no stepping further away in +n direction).
-        for label, s in (("s1", s1), ("s2", s2), ("cc", cc)):
-            delta = s - c
-            # The displacement must leave the normal axis unchanged OR step +1 in
-            # the normal direction; it must never go in -n direction.
-            n_dot = int(delta @ normal)
-            if n_dot < 0:
-                issues.append(
-                    f"  AO {label} @ uv=({cu},{cv}) = {s}, "
-                    f"delta {delta} steps in -n direction (broken)"
-                )
-    return issues
+    # The face-neighbor cube = the cube at delta[axis] = -1 along D's axis
+    # (so its center is one step in the +D direction from lp).
+    # Wait — actually the face-neighbor cube is at corner + delta where
+    # delta[axis] = -1 (so delta = (-1 or 0, ...), and the cube position
+    # is corner + delta which has D-axis component = s + (-1) = s-1 = 0 if s=1,
+    # i.e. the cube center is at axis component 0 = the FACE_NEIGHBOR cube (lp
+    # itself)! No that's the source voxel cube.
+    #
+    # Let me rethink: cube at integer p spans [p, p+1]. Vertex at corner is
+    # shared by cubes at p = corner + delta where delta ∈ {-1, 0}^3 (so the
+    # cube spans [corner+delta, corner+delta+1] which contains vertex `corner`).
+    #
+    # For +X face (D=+X, axis=0, s=+1), corner = (1, 1, 0) (say). Cubes sharing
+    # this vertex are at p = (1,1,0)+delta where delta ∈ {-1,0}^3:
+    #   (0,0,-1), (1,0,-1), (0,1,-1), (1,1,-1), (0,0,0), (1,0,0), (0,1,0), (1,1,0)
+    # Face-neighbor cube = lp + D = (0,0,0)+(1,0,0) = (1,0,0). Yes!
+    # Outside-face cubes (D-axis component of p == s, i.e. p[axis] = 1):
+    #   (1,0,-1), (1,1,-1), (1,0,0), (1,1,0)
+    # Exclude face-neighbor (1,0,0):
+    #   (1,0,-1), (1,1,-1), (1,1,0)  ← 3 occluder cubes for corner (1,1,0). ✓
 
+    neighbor = list(D)  # face-neighbor at (D-axis=s, others=0): equal to D itself
+    face_neighbor = tuple(neighbor)  # = (D_x, D_y, D_z)
 
-def render_cube_ascii():
-    """Depict each face as a 4x4 grid; top-left corner = uv(0,0)."""
-    print(
-        "Cube faces (ASCII). V = visible texture (O=corner(0,0), T=corner(1,0), B=corner(1,1), L=corner(0,1))."
-    )
-    print("Anchor = first corner written. Reading order = uv corner sequence 0..3.")
-    print()
-    for name, n, anchor, u, v in FACES:
-        # Build a 2x2 grid of the 4 corners, labeled with their uv indices.
-        # uv(0,0) sits at the anchor; uv(1,0)=anchor+u; uv(1,1)=anchor+u+v; uv(0,1)=anchor+v.
-        grid = [["." for _ in range(5)] for _ in range(5)]
-        # Place 'anchor' at grid cell (0,0); +u direction is right; +v direction is down.
-        u_vec = np.array([1, 0])  # grid-space
-        v_vec = np.array([0, 1])
-        u_step = 4  # magnitude in grid cells
-        origin = np.array([0, 0])
-        markers = {0: "O", 1: "T", 2: "B", 3: "L"}
-        for i, (cu, cv) in enumerate(CORNER_UV):
-            gp = origin + cu * u_vec * u_step + cv * v_vec * u_step
-            grid[gp[1]][gp[0]] = markers[i]
-        # Draw arrows for u and v at the anchor.
-        # Print the grid (top-down so v goes downward).
-        print(f"Face {name}  (normal={tuple(n)})")
-        for row in grid:
-            print("  " + " ".join(c for c in row))
-        print()
-
-
-def diff_existing():
-    """Compare against constants currently in shaders/mesh.comp.glsl.
-    Print PASS/FAIL per check so we can see what's broken without re-reading the
-    shader by hand."""
-    try:
-        from pathlib import Path
-
-        p = Path(__file__).resolve().parent.parent / "shaders" / "mesh.comp.glsl"
-        src = p.read_text()
-    except Exception as e:
-        print(f"could not read mesh.comp.glsl: {e}")
-        return
-
-    # Extract FACE_DIR[6] block.
-    import re
-
-    m = re.search(r"FACE_DIR\[6\][^=]*=\s*ivec3\[6\]\(([^)]+)\)", src, re.DOTALL)
-    if not m:
-        print("could not find FACE_DIR")
-        return
-    dirs = re.findall(r"ivec3\((-?\d+),(-?\d+),(-?\d+)\)", m.group(1))
-    actual_dir = [tuple(map(int, d)) for d in dirs]
-    expect_dir = [tuple(int(x) for x in n) for _, n, _, _, _ in FACES]
-    print(
-        "FACE_DIR: ",
-        "PASS"
-        if actual_dir == expect_dir
-        else f"FAIL (actual={actual_dir}, expect={expect_dir})",
-    )
-
-    m = re.search(r"FACE_CORNERS\[24\][^=]*=\s*ivec3\[24\]\(([^)]+)\)", src, re.DOTALL)
-    if not m:
-        print("could not find FACE_CORNERS")
-        return
-    cs = re.findall(r"ivec3\((-?\d+),(-?\d+),(-?\d+)\)", m.group(1))
-    actual_corners = [tuple(map(int, c)) for c in cs]
-    expect_corners = []
-    for _, _, anchor, u, v in FACES:
-        for cu, cv in CORNER_UV:
-            p = anchor + cu * u + cv * v
-            expect_corners.append(tuple(int(x) for x in p))
-    if actual_corners == expect_corners:
-        print("FACE_CORNERS: PASS")
-    else:
-        print("FACE_CORNERS: FAIL")
-        for i, (a, e) in enumerate(zip(actual_corners, expect_corners)):
-            if a != e:
-                print(f"  idx {i}: actual={a} expect={e}")
-
-    m = re.search(r"AO_OFFSETS\[72\][^=]*=\s*ivec3\[72\]\(([^)]+)\)", src, re.DOTALL)
-    if not m:
-        print("could not find AO_OFFSETS")
-        return
-    os = re.findall(r"ivec3\((-?\d+),(-?\d+),(-?\d+)\)", m.group(1))
-    actual_ao = [tuple(map(int, x)) for x in os]
-    expect_ao = []
-    for _, _, anchor, u, v in FACES:
-        for cu, cv in CORNER_UV:
-            s1, s2, cc = ao_offsets(anchor, u, v, cu, cv)
-            expect_ao.append(tuple(int(x) for x in s1))
-            expect_ao.append(tuple(int(x) for x in s2))
-            expect_ao.append(tuple(int(x) for x in cc))
-    if actual_ao == expect_ao:
-        print("AO_OFFSETS: PASS")
-    else:
-        print("AO_OFFSETS: FAIL")
-        for i, (a, e) in enumerate(zip(actual_ao, expect_ao)):
-            if a != e:
-                print(f"  idx {i}: actual={a} expect={e}")
-
-
-def main():
-    if "--diff" in sys.argv:
-        diff_existing()
-        return
-
-    print("===== Face geometry verification =====\n")
-    all_ok = True
-    for i, (name, n, anchor, u, v) in enumerate(FACES):
-        issues = check_face(i, name, n, anchor, u, v)
-        if issues:
-            all_ok = False
-            print(f"Face {i} {name}: {len(issues)} issue(s)")
-            for s in issues:
-                print("  " + s)
+    edges = []      # occluder cubes differing from face-neighbor on exactly 1 tangent axis
+    diagonal = None  # occluder differing on both tangent axes
+    for delta in deltas:
+        p = tuple(corner[i] + delta[i] for i in range(3))
+        # must share vertex (assumed by construction)
+        # Outside-face side: p[axis] == s
+        if p[axis] != corner[axis]:
+            continue
+        # exclude the face-neighbor cube itself
+        if p == face_neighbor:
+            continue
+        # compare to face-neighbor on the 2 tangent axes
+        d_t1 = p[t1] - face_neighbor[t1]
+        d_t2 = p[t2] - face_neighbor[t2]
+        nonzero_t = (1 if d_t1 != 0 else 0) + (1 if d_t2 != 0 else 0)
+        if nonzero_t == 1:
+            edges.append(p)
+        elif nonzero_t == 2:
+            diagonal = p
         else:
-            print(
-                f"Face {i} {name}: OK (anchor={tuple(anchor)}, u={tuple(u)}, v={tuple(v)}, "
-                f"u x v = {tuple(cross(u, v))} = normal)"
+            raise AssertionError(
+                f"occluder {p} has zero tangent delta from face-neighbor {face_neighbor}"
             )
-    print()
-    render_cube_ascii()
 
-    print("Corner sequence (uv 0..3) for face +Y (top of a grass block):")
-    _, n, anchor, u, v = FACES[2]
-    for i, (cu, cv) in enumerate(CORNER_UV):
-        p = corner_pos(anchor, u, v, cu, cv)
-        print(
-            f"  uv=({cu},{cv}) -> world pos {tuple(int(x) for x in p)}  "
-            f"-> vertex {i} of the quad (triangle 0,1,2 / 0,2,3)"
+    if len(edges) != 2:
+        raise AssertionError(
+            f"Expected 2 edge occluders for D={D} corner={corner}, got {len(edges)}: {edges}"
         )
+    if diagonal is None:
+        raise AssertionError(f"No diagonal occluder for D={D} corner={corner}")
+    # cornerAO(s1, s2, corner): s1=side1=edge1, s2=side2=edge2, corner=diagonal.
+    return [edges[0], edges[1], diagonal]
 
-    print("\nAO samples for face +Y corner uv=(0,0):")
-    _, n, anchor, u, v = FACES[2]
-    s1, s2, cc = ao_offsets(anchor, u, v, 0, 0)
-    print(
-        f"  s1={tuple(int(x) for x in s1)}  s2={tuple(int(x) for x in s2)}  "
-        f"corner={tuple(int(x) for x in cc)}"
-    )
-    # All three must be above the top of the block the corner sits on, since they
-    # are the 3 voxels above the +Y face adjacent to that corner.
-    print(f"  (each must lie at world Y=+1 to be on the +Y plane; verify by hand.)")
 
-    print()
-    print("===== Result: ", "ALL OK" if all_ok else "FAILURES", "=====")
+def emit_wgsl():
+    lines = []
+    lines.append("// AUTO-GENERATED by tools/verify_face_geometry.py — do not hand-edit.")
+    lines.append("// FACE_DIR[6] (also defined in mesh.wgsl as inline fn):")
+    lines.append("const FACE_DIR : array<vec3<i32>, 6> = array<vec3<i32>, 6>(")
+    for D in FACE_DIRS:
+        lines.append(f"    vec3<i32>({D[0]:+d},{D[1]:+d},{D[2]:+d}),")
+    lines.append(");")
+    lines.append("")
+
+    lines.append("// FACE_CORNERS[24]: per-face, 4 corner offsets (CCW from outside).")
+    lines.append("// Index by face * 4 + corner_idx (0..3).")
+    lines.append("const FACE_CORNERS : array<vec3<i32>, 24> = array<vec3<i32>, 24>(")
+    for fi, D in enumerate(FACE_DIRS):
+        corners = face_corners_ccw(D)
+        for c in corners:
+            lines.append(f"    vec3<i32>({c[0]:+d},{c[1]:+d},{c[2]:+d}),")
+    lines.append(");")
+    lines.append("")
+
+    lines.append("// AO_OFFSETS[72]: per-face, per-corner, 3 occluder cube offsets.")
+    lines.append("// Index by (face * 4 + corner_idx) * 3 + (0=s1, 1=s2, 2=corner).")
+    lines.append("const AO_OFFSETS : array<vec3<i32>, 72> = array<vec3<i32>, 72>(")
+    for fi, D in enumerate(FACE_DIRS):
+        corners = face_corners_ccw(D)
+        for ci, corner in enumerate(corners):
+            offs = ao_offsets_for_corner(D, corner)
+            # Each occluder is a cube position relative to lp, i.e. an AO_OFFSET.
+            for o in offs:
+                lines.append(f"    vec3<i32>({o[0]:+d},{o[1]:+d},{o[2]:+d}),")
+    lines.append(");")
+
+    return "\n".join(lines)
+
+
+def emit_json():
+    """JSON dump for the re-derivation test in tests/mesh.test.ts to compare against."""
+    import json
+    out = {"FACE_DIRS": FACE_DIRS, "FACE_CORNERS": [], "AO_OFFSETS": []}
+    for D in FACE_DIRS:
+        for c in face_corners_ccw(D):
+            out["FACE_CORNERS"].append(list(c))
+    for D in FACE_DIRS:
+        for corner in face_corners_ccw(D):
+            for o in ao_offsets_for_corner(D, corner):
+                out["AO_OFFSETS"].append(list(o))
+    return json.dumps(out, indent=2)
 
 
 if __name__ == "__main__":
-    main()
+    wgsl = emit_wgsl()
+    print(wgsl)
+    print()
+    print("// --- JSON dump for tests/mesh.test.ts ---")
+    print(emit_json())
