@@ -44,21 +44,38 @@ async function main() {
     // ponytail: click canvas → request pointer lock (browser requires user
     // gesture; cannot auto-lock on page load). Esc unlocks. F also toggles.
     canvas.addEventListener('click', () => {
-        if (!mouseLocked) canvas.requestPointerLock();
+        if (!mouseLocked) {
+            canvas.requestPointerLock();
+            void requestKeyboardLock();
+        }
     });
 
-    // Ctrl+W must do nothing — closing app = world loss, no save.
-    // bug_hunt_14: prior guard fought with Ctrl=sprint; sprint is now on
-    // Shift so Ctrl is free to be intercepted. Capture phase + cancelBubble
-    // hits Chrome's event chain at the earliest point.
-    window.addEventListener('keydown', (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.code === 'KeyW') {
-            e.preventDefault();
-            e.stopPropagation();
-            e.cancelBubble = true;
-            return false;
-        }
-    }, { capture: true, passive: false });
+    // Suppress Chrome accel keys (Ctrl+D bookmark, Ctrl+T newtab, Ctrl+W
+    // close, F5 reload, etc) without breaking sprint. Sprint is on Ctrl so
+    // any JS preventDefault on Ctrl+<letter> also kills sprint+<letter>
+    // movement (bug_hunt_20: blocking Ctrl+D broke sprint strafe right).
+    // Keyboard Lock API: requests exclusive capture of named keys; Chrome
+    // stops processing them as accelerators AND still delivers keydown to
+    // the page. Requires document in fullscreen (we request both on first
+    // click alongside pointer lock).
+    // Keys we want to capture: any gameplay key + dangerous accel chars.
+    // Once locked, Chrome ignores its own accelerators for those keys.
+    const LOCK_KEYS = [
+        'KeyW', 'KeyA', 'KeyS', 'KeyD',                  // movement (Ctrl sprint combos)
+        'KeyF', 'KeyL',                                  // F=toggle pointer lock, L=f3? no F3 is F3
+        'KeyT', 'KeyN', 'KeyH', 'KeyJ', 'KeyB', 'KeyO', 'KeyP',  // non-gameplay accels
+        'F5',
+    ];
+    async function requestKeyboardLock() {
+        try {
+            if (document.fullscreenEnabled && !document.fullscreenElement) {
+                await canvas.requestFullscreen();
+            }
+            // @ts-ignore — keyboard.lock not in lib yet but shipping in Chrome.
+            const k = (navigator as any).keyboard;
+            if (typeof k?.lock === 'function') await k.lock(LOCK_KEYS);
+        } catch { /* swallow — not all browsers support it */ }
+    }
 
     document.addEventListener('keydown', (e) => {
         keysDown.add(e.code);
@@ -101,12 +118,12 @@ async function main() {
             // Left click: break.
             const ok = engine.breakBlock();
             if (ok) console.log(`[break] OK @ f${engine.frameCounter}`);
-            else console.log(`[break] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadback !== null}`);
+            else console.log(`[break] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadbacks.size}`);
         } else if (e.button === 2) {
             // Right click: place current hotbar block.
             const ok = engine.placeBlock(W.HOTBAR[hotbarSlot]);
             if (ok) console.log(`[place ${W.HOTBAR[hotbarSlot]}] OK @ f${engine.frameCounter}`);
-            else console.log(`[place] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadback !== null}`);
+            else console.log(`[place] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadbacks.size}`);
         }
     });
 
@@ -192,31 +209,32 @@ async function main() {
         engine.renderFrame();
 
         if (!spawnResolved) {
-            // Update loader progress = % of nearby chunks meshed.
-            const target = engine.expectedChunkCount();
+            // Update loader progress = % of inner-core chunks meshed (full cube
+            // is too slow to wait for — ponytail: spawn on small core, outer
+            // chunks fill in after player drops).
+            const target = engine.spawnTargetInnerCore();
             const meshed = engine.countState(W.CS_MESHED) + engine.countState(W.CS_DIRTY);
             const pct = target > 0 ? Math.min(100, Math.floor((meshed / target) * 100)) : 0;
             loaderFill.style.width = pct + '%';
-            // ponytail: at 100%, surface mirror warmup progress so stuck
-            // spawn isn't a black box. cyan=mirroring, green=ready-to-spawn.
             if (pct >= 100) {
                 const n = engine.cpuVoxels.size;
-                const inflight = engine.pendingReadback !== null;
+                const inflight = engine.pendingReadbacks.size;
                 loaderFill.style.background = '#6cc';
                 loaderStatus.textContent =
-                    `${meshed}/${target} chunks · mirror ${n}${inflight ? ' (1 in-flight)' : ''}`;
+                    `${meshed}/${target} chunks · mirror ${n}${inflight ? ` (${inflight} in-flight)` : ''}`;
             } else {
                 loaderStatus.textContent =
                     `${meshed}/${target} chunks meshed · ${pct}%`;
             }
 
-            // Only attempt spawn once all nearby chunks have meshed.
+            // Spawn as soon as inner core is meshed + CPU mirror has any solid.
             if (meshed >= target) {
                 const spawnY = engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
                 if (spawnY !== null) {
                     // +1 = stand on top of highest block (eye at top-block Y + 1).
                     camera.pos = [camera.pos[0], spawnY + 1, camera.pos[2]];
                     spawnResolved = true;
+                    engine.playerSpawned = true;  // CubicChunks borrow: anchor Y to player now
                     loader.classList.add('hidden');
                     console.log(`[spawn] resolved y=${spawnY + 1}, ${meshed} chunks ready`);
                 }
@@ -241,7 +259,7 @@ async function main() {
                 `pitch: ${(camera.pitch * 180 / Math.PI).toFixed(1)}°\n` +
                 `fwd: ${f[0].toFixed(3)} ${f[1].toFixed(3)} ${f[2].toFixed(3)}\n` +
                 `alloc: ${engine.cm.coordToHandle.size}  gen:${p.genChunks} mesh:${p.meshChunks} active:${p.activeChunks}\n` +
-                `mirror: ${engine.cpuVoxels.size} cpu voxels (1 readback/${engine.pendingReadback !== null ? 'in-flight' : 'idle'})\n` +
+                `mirror: ${engine.cpuVoxels.size} cpu voxels (${engine.pendingReadbacks.size} readbacks in-flight)\n` +
                 `draw: ${p.drawCalls} calls, ~${(p.drawVerts / 1000).toFixed(0)}k verts (cap)\n` +
                 `cpu: ${ms(p.cpuFrameUs)} (alloc ${ms(p.allocUs)} jobL ${ms(p.jobListUs)} up ${ms(p.uploadUs)} bg ${ms(p.bindGroupUs)} ubo ${ms(p.uboUs)} enc ${ms(p.encodeUs)} sub ${ms(p.submitUs)})\n` +
                 `hotbar[${hotbarSlot}]: ${W.HOTBAR[hotbarSlot]}`;

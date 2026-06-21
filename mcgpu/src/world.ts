@@ -11,18 +11,17 @@
 export const CHUNK_DIM = 16;
 export const CHUNK_VOL = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
-// ponytail: WebGPU maxBufferSize cap on RTX 3060 = 1GB. Budget:
-//   2048 chunks * 4096 voxels * 1B = 8MB voxel arena
-//   2048 * 16384 verts * 20B = 671MB vertex SSBO  (under 1GB cap)
-// bug_hunt_4: MAX_VERTS_PER_CHUNK was 4096 (=682 exposed faces max). Most
-// surface chunks have 1000+ exposed faces → overflow check `if (prevVerts+6 >
-// MAX_VERTS_PER_CHUNK) continue` silently skipped vertexSSBO writes for late
-// faces BUT atomicAdd already incremented the counter → finalize drew 4096
-// verts where many slots had stale/garbage data → "invisible blocks."
-// Fix: raise vpc to 16384 (2730 faces budget — comfortably covers surface
-// chunks); drop MAX_CHUNKS to 2048 (render r=8 needs 1445, fits with headroom).
-export const MAX_CHUNKS = 2048;
-export const MAX_ACTIVE_CHUNKS = 2048;
+// ponytail: WebGPU maxBufferSize cap on RTX 3060 DX12 = 1GiB (=1073741824).
+//   MAX_CHUNKS (voxel arena) = 8192 * 4096 * 1B = 32MB  (cheap)
+//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 2873 * 16384 verts * 20B = 941MB (≤ 1GiB)
+// MAX_ACTIVE_CHUNKS matches worst-case full-cube alloc count for r=6 dy=17
+// ((2*6+1)^2 * 17 = 2873) so job-list + drawBuf + vertex SSBO never overflow.
+// bug_hunt_4: MAX_VERTS_PER_CHUNK=16384 (2730 faces — covers surface chunks).
+// bug_hunt_17: was r=8 dy=17 = 4913 chunks * 16384 * 20 = 1.6GiB → adapter
+// rejects requestDevice (cap 1GiB). Shrunk horizontal radius (8→6) to fit
+// under cap while keeping vpc=16384 (no overflow regression) + 17 vertical.
+export const MAX_CHUNKS = 8192;
+export const MAX_ACTIVE_CHUNKS = 2873;
 export const MAX_VERTS_PER_CHUNK = 16384;
 export const MAX_VERTS = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 
