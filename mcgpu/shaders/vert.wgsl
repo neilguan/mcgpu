@@ -3,6 +3,7 @@
 // Ported from /mnt/c/stuff/mcgpu/shaders/passthrough.vert.glsl.
 // VsOut struct declared in common.wgsl (shared with frag.wgsl).
 // bug_hunt_54: chunkIdx from DrawCmd.firstInstance via @builtin(instance_index).
+// bug_hunt_55: position packed u8 chunk-local; vert adds worldBase from chunkTableRO.
 
 @vertex
 fn main(
@@ -10,8 +11,17 @@ fn main(
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
     let vert = vertexSSBOView[vi];
+    let chunkIdx = ii;
 
-    let worldPos = vec3<f32>(f32(vert.x), f32(vert.y), f32(vert.z));
+    // bug_hunt_55: unpack u8 chunk-local pos, add worldBase = chunkCoord * CHUNK_DIM.
+    let ci = chunkTableRO.chunks[chunkIdx];
+    let worldBase = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ) * i32(CHUNK_DIM);
+    let localPos = vec3<i32>(
+        i32(vert.packed_pos & 0xFFu),
+        i32((vert.packed_pos >> 8u) & 0xFFu),
+        i32((vert.packed_pos >> 16u) & 0xFFu),
+    );
+    let worldPos = vec3<f32>(vec3<i32>(worldBase + localPos));
 
     // bug_hunt_50: UV unpacked from u16 (was u8, capped UV≤1.0 → greedy rects
     // with UV>1 wrapped to ~1.0, stretched textures). New layout:
@@ -33,6 +43,6 @@ fn main(
     out.worldPos = worldPos;
     out.normal = faceNormal(face);
     out.light = vert.light;
-    out.chunkIdx = ii;  // bug_hunt_54: from DrawCmd.firstInstance
+    out.chunkIdx = chunkIdx;
     return out;
 }

@@ -110,11 +110,15 @@ fn sampleVoxelOrNeighbor(ci: ChunkInfo, lp: vec3<i32>, offset: vec3<i32>) -> u32
     return readVoxel(nc.slot, vec3<u32>(u32(cx), u32(cy), u32(cz)));
 }
 
-fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, blockId: u32) -> ChunkVertex {
+fn packVertex(world_pos: vec3<i32>, uv: vec2<f32>, face: u32, blockId: u32, worldBase: vec3<i32>) -> ChunkVertex {
     var v: ChunkVertex;
-    v.x = world_pos.x;
-    v.y = world_pos.y;
-    v.z = world_pos.z;
+    // bug_hunt_55: pack position as u8 chunk-local. Fits 0..15 (CHUNK_DIM=16).
+    // Vert reconstructs world pos: worldBase + unpack(packed_pos).
+    let local = world_pos - worldBase;
+    v.packed_pos =
+        (u32(local.x) & 0xFFu)
+      | ((u32(local.y) & 0xFFu) << 8u)
+      | ((u32(local.z) & 0xFFu) << 16u);
     // bug_hunt_50: UV was u8 (max 1.0) — wraps greedy-mesh UV>1 via &0xFF
     // → all corners stored ~1.0 → atlas sample stretched one tile across whole
     // merged rect (the "textures stretched along faces" symptom).
@@ -300,7 +304,7 @@ fn main(
                     sv = f32(w);
                 }
                 let uv = vec2<f32>(base_uv.x * su, base_uv.y * sv);
-                corners[c] = packVertex(wpos, uv, f, blockId);
+                corners[c] = packVertex(wpos, uv, f, blockId, worldBase);
             }
 
             // AtomicAdd 6 verts (2 tris).

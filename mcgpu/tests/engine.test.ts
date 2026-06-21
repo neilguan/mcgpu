@@ -12,10 +12,10 @@ describe('engine constants', () => {
         expect(GEN_FLAGS_DEFAULT & W.GEN_FLAG_WORM_CAVES).not.toBe(0);
     });
 
-    it('RENDER_RADIUS = 9, RENDER_RADIUS_Y = 8 (bug_hunt_54: chunkIdx→instance_index frees 4B/vert)', () => {
-        // bug_hunt_53: was 24B vert → ry 7 (cap 5461). bug_hunt_54: chunkIdx
-        // via DrawCmd.firstInstance, struct back to 20B → cap 6553, ry 8.
-        expect(RENDER_RADIUS).toBe(9);
+    it('RENDER_RADIUS = 11, RENDER_RADIUS_Y = 8 (bug_hunt_55: 12B verts fit r=11 cube)', () => {
+        // bug_hunt_55: ChunkVertex 20→12B (pos u8). Cap 6553→10922. Cube for
+        // r=11 ry=8 = 23·17·23 = 8993 ≤ 10922. Was r=9 ry=8 =6137 pre-u8-pack.
+        expect(RENDER_RADIUS).toBe(11);
         expect(RENDER_RADIUS_Y).toBe(8);
     });
 

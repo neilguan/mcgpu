@@ -210,7 +210,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
             { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
             { binding: 12, visibility: GPUShaderStage.VERTEX,   buffer: { type: 'read-only-storage' } },
             { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-            { binding: 14, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+            { binding: 14, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
         ],
     });
 

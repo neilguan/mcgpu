@@ -12,11 +12,11 @@ export const CHUNK_DIM = 16;
 export const CHUNK_VOL = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
 // ponytail: WebGPU maxBufferSize cap on this adapter = 2GiB (=2147483648).
-//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 6553 * 16384 verts * 20B = 2,147,635,200 ≈ 2GiB
-// bug_hunt_54: ChunkVertex back to 20B (chunkIdx via firstInstance, not field).
-//   Was 24B under bug_hunt_53 → cap 5461 (05461). Now 5461→6553 restored.
+//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 10922 * 16384 verts * 12B = 2,147,483,648 ≈ 2GiB
+// bug_hunt_55: ChunkVertex 20→12B (pos u8). Cap 6553→10922. r=11 ry=8 =
+// 23·17·23 = 8993 ≤ 10922.
 export const MAX_CHUNKS = 16384;
-export const MAX_ACTIVE_CHUNKS = 6553;
+export const MAX_ACTIVE_CHUNKS = 10922;
 export const MAX_VERTS_PER_CHUNK = 16384;
 export const MAX_VERTS = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 
@@ -132,19 +132,17 @@ export const CI_OFFSET = {
 // Tests assert CHUNK_INFO_BYTES == 64. _pad0 in wgsl would push it to 68, breaking
 // the test. Remove _pad0 from shaders/common.wgsl ChunkInfo declaration.
 
-// ChunkVertex: 20 bytes = 5 u32 fields.
-// bug_hunt_54: was 24B with chunkIdx field; chunkIdx now flows via
-// DrawCmd.firstInstance → @builtin(instance_index), so per-vert storage drops.
-export const CHUNK_VERTEX_U32 = 5;
+// ChunkVertex: 12 bytes = 3 u32 fields.
+// bug_hunt_55: x/y/z packed as u8 chunk-local (was 3×i32=12B). World base
+// lives in ChunkInfo.coordX/Y/Z; vert adds back after unpacking.
+export const CHUNK_VERTEX_U32 = 3;
 export const CHUNK_VERTEX_BYTES = CHUNK_VERTEX_U32 * 4;
 export interface ChunkVertexFields {
-    x: number;
-    y: number;
-    z: number;
+    packed_pos: number;       // bug_hunt_55: x:8 | y:8 | z:8 | pad:8 (chunk-local 0..15)
     packed_uv_face: number;  // bug_hunt_50: u16 UV u + u16 UV v
-    light: number;           // bug_hunt_53: sky:4 | face:3 | blockId:8 (ao moved to frag)
+    light: number;           // bug_hunt_53: sky:4 | face:3 | blockId:8
 }
-export const CV_OFFSET = { x: 0, y: 1, z: 2, packed_uv_face: 3, light: 4 };
+export const CV_OFFSET = { packed_pos: 0, packed_uv_face: 1, light: 2 };
 
 // DrawCmd: 16 bytes = 4 u32 fields (matches WGPUBufferUsage.INDIRECT drawIndirect layout).
 export const DRAW_CMD_U32 = 4;

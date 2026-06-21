@@ -294,15 +294,14 @@ describe('bug_hunt_53: per-fragment AO via voxelArenaRO + chunkIdx', () => {
         expect(meshSrc).not.toMatch(/<<\s*7u.*ao/);
     });
 
-    it('common.wgsl: ChunkVertex struct 5 u32 (chunkIdx moved to instance_index)', () => {
-        // bug_hunt_54: chunkIdx removed from ChunkVertex (was 6 u32, now 5).
+    it('common.wgsl: ChunkVertex struct 3 u32 (bug_hunt_55: pos packed u8)', () => {
+        // bug_hunt_54: chunkIdx removed (5 u32). bug_hunt_55: x/y/z → packed_pos (3 u32).
         const start = commonSrc.indexOf('struct ChunkVertex');
         expect(start).toBeGreaterThan(-1);
         const end = commonSrc.indexOf('};', start);
         const structBody = commonSrc.substring(start, end);
-        expect(structBody).not.toContain('chunkIdx');
         const fields = structBody.match(/^\s*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*[a-z]/gm) || [];
-        expect(fields.length).toBe(5);
+        expect(fields.length).toBe(3);
     });
 
     it('common.wgsl: Ao_OFFSETS + FACE_DIR + cornerAO in common (shared mesh+frag)', () => {
@@ -357,5 +356,54 @@ describe('bug_hunt_53: per-fragment AO via voxelArenaRO + chunkIdx', () => {
             if (call.startsWith('fn ')) { continue; }
             expect(call).not.toContain('chunkIdx');
         }
+    });
+});
+
+// bug_hunt_55: position packed u8 chunk-local. Drops 3 × i32 (12B) → 1 u32
+// (4B). ChunkVertex 20→12B → pool 10922 → RENDER_RADIUS 9→11.
+describe('bug_hunt_55: position u8 chunk-local packing', () => {
+    const meshSrc = readFileSync(join(SHADERS, 'mesh.wgsl'), 'utf8');
+    const vertSrc = readFileSync(join(SHADERS, 'vert.wgsl'), 'utf8');
+    const commonSrc = readFileSync(join(SHADERS, 'common.wgsl'), 'utf8');
+
+    it('common.wgsl: ChunkVertex struct has packed_pos u32 (not separate x/y/z i32)', () => {
+        const start = commonSrc.indexOf('struct ChunkVertex');
+        expect(start).toBeGreaterThan(-1);
+        const end = commonSrc.indexOf('};', start);
+        const structBody = commonSrc.substring(start, end);
+        expect(structBody).toContain('packed_pos');
+        expect(structBody).not.toMatch(/^\s*x\s*:\s*i32/m);
+        expect(structBody).not.toMatch(/^\s*y\s*:\s*i32/m);
+        expect(structBody).not.toMatch(/^\s*z\s*:\s*i32/m);
+        const fields = structBody.match(/^\s*[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*[a-z]/gm) || [];
+        expect(fields.length).toBe(3);  // packed_pos, packed_uv_face, light
+    });
+
+    it('mesh.wgsl: packVertex writes x/y/z as u8 into packed_pos', () => {
+        // Pattern: pack_pos = x | (y<<8) | (z<<16)
+        expect(meshSrc).toMatch(/packed_pos\s*=/);
+        expect(meshSrc).toMatch(/<<\s*8u/);
+        expect(meshSrc).toMatch(/<<\s*16u/);
+    });
+
+    it('mesh.wgsl: packVertex writes chunk-local pos (worldBase subtracted before packing)', () => {
+        // Packed u8 only holds 0..255, so vert pos must be chunk-local.
+        // Mesh should subtract worldBase from world_pos before packing.
+        expect(meshSrc).toMatch(/-.*worldBase|- worldBase|worldBase.*-/);
+    });
+
+    it('vert.wgsl: unpacks packed_pos u8 and adds back worldBase', () => {
+        // Pattern: pack_pos & 0xFFu, (>>8u) & 0xFFu, (>>16u) & 0xFFu
+        expect(vertSrc).toMatch(/packed_pos/);
+        expect(vertSrc).toMatch(/&\s*0xFFu/);
+        expect(vertSrc).toMatch(/>>\s*8u/);
+        expect(vertSrc).toMatch(/>>\s*16u/);
+    });
+
+    it('vert.wgsl: looks up chunkTableRO for worldBase (chunkIdx via instance_index)', () => {
+        // Reconstruct world position: chunkCoord * CHUNK_DIM + localPos.
+        // chunkIdx from @builtin(instance_index). chunkTableRO binding visible to VERTEX.
+        expect(vertSrc).toMatch(/chunkTableRO/);
+        expect(vertSrc).toMatch(/coordX|coordY|coordZ/);
     });
 });

@@ -100,9 +100,7 @@ struct ChunkTable {
 @group(0) @binding(14) var<storage, read> chunkTableRO: ChunkTable;
 
 struct ChunkVertex {
-    x: i32,
-    y: i32,
-    z: i32,
+    packed_pos: u32,       // bug_hunt_55: x:8 | y:8 | z:8 | pad:8 (chunk-local 0..15)
     packed_uv_face: u32,  // bug_hunt_50: u16 UV u + u16 UV v
     light: u32,           // bug_hunt_53: sky:4 | face:3 | blockId:8 (ao moved to frag)
     // bug_hunt_54: owning chunk handle flows via DrawCmd.firstInstance + @builtin(instance_index), not stored per-vert.

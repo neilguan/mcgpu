@@ -5,8 +5,8 @@ import * as W from './world';
 import * as C from './camera';
 import * as CM from './chunk_manager';
 import * as G from './gpu';
-export const RENDER_RADIUS = 9;        // 2.13x baseline (was 6). cube=19·19·17=6137 ≤ pool 6553.
-export const RENDER_RADIUS_Y = 8;      // bug_hunt_54: back to 8 (chunkIdx→firstInstance).
+export const RENDER_RADIUS = 11;       // bug_hunt_55: 12B verts → cap 10922, cube 8993 ≤ 10922.
+export const RENDER_RADIUS_Y = 8;      // unchanged (ry=8 cube = 17·23·23 = 8993).
 export const TECTONIC_BASE_SURFACE_WORLD = 0;
 export const TECTONIC_SURFACE_HEADROOM = 100;
 export const GEN_FLAGS_DEFAULT =
