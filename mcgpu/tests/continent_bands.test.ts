@@ -40,7 +40,7 @@ describe('continent banding cross-language parity', () => {
     const keys = [
         'CONTINENT_FREQ', 'CONTINENT_DEEP_OCEAN_T', 'CONTINENT_OCEAN_T',
         'CONTINENT_LAND_T', 'CONTINENT_OCEAN_FLOOR', 'CONTINENT_DEEP_OCEAN_FLOOR',
-        'CONTINENT_MOUNT_MULT',
+        'CONTINENT_MOUNT_MULT', 'BAND_BLEND_WIDTH',
         'CHEESE_FREQ', 'CHEESE_Y_SCALE', 'CHEESE_ADDITIVE', 'CHEESE_THRESH',
         'CHEESE_MIN_DEPTH',
         'WEATHERING_FREQ', 'WEATHERING_MULT', 'WEATHERING_THRESH',
@@ -136,15 +136,37 @@ describe('continent banding cross-language parity', () => {
         expect(minDepth).toBeGreaterThan(0);
     });
 
-    it('gen.wgsl: continent band selector drives surfaceHeight (4 bands)', () => {
-        // Regression guard: surfaceHeight must branch on band value, not just
-        // linear-sum 6 sources. Catches accidental revert to pre-tectonic-band
-        // path.
+    it('gen.wgsl: continent band drives surfaceHeight via bandBlendWeights', () => {
+        // bug_hunt_39: surfaceHeight must use smoothstep blend weights, not
+        // the prior hard if/else band switch (produced 14-block cliff at
+        // ocean→land boundary). Catches accidental revert.
         const src = readShader('gen.wgsl');
         expect(src).toContain('let band = continentBand(cRaw);');
-        expect(src).toContain('if (band == BAND_DEEP_OCEAN)');
-        expect(src).toContain('if (band == BAND_OCEAN)');
-        expect(src).toContain('if (band == BAND_MOUNTAIN)');
+        expect(src).toContain('let weights = bandBlendWeights(cRaw);');
+        // All 4 band surface formulas referenced in blend.
+        expect(src).toContain('surfDeep');
+        expect(src).toContain('surfOcean');
+        expect(src).toContain('surfLand');
+        expect(src).toContain('surfMount');
+        // Hard if/else on band removed from surfaceHeight path.
+        // (continentBand fn + weatheringOffset still use band internally —
+        // assertion scopes to the surfaceHeight computation only.)
+        const mainStart = src.indexOf('let weights = bandBlendWeights');
+        const mainEnd = src.indexOf('surfaceHeight = erodeSurface', mainStart);
+        const surfaceBody = src.substring(mainStart, mainEnd);
+        expect(surfaceBody).not.toContain('if (band == BAND_DEEP_OCEAN)');
+        expect(surfaceBody).not.toContain('if (band == BAND_OCEAN)');
+        expect(surfaceBody).not.toContain('if (band == BAND_MOUNTAIN)');
+    });
+
+    it('gen.wgsl: BAND_BLEND_WIDTH const present (smoothstep transition zone)', () => {
+        const wgslConsts = scrapeConsts(readShader('gen.wgsl'));
+        const pyConsts = scrapeConsts(pythonOutput());
+        const inShader = wgslConsts.get('BAND_BLEND_WIDTH');
+        const fromPython = pyConsts.get('BAND_BLEND_WIDTH');
+        expect(inShader, 'BAND_BLEND_WIDTH missing from gen.wgsl').toBeDefined();
+        expect(fromPython, 'BAND_BLEND_WIDTH missing from python output').toBeDefined();
+        expect(parseFloat(inShader!)).toBeCloseTo(parseFloat(fromPython!), 5);
     });
 
     it('gen.wgsl: weatheringOffset applied to surfaceHeight', () => {
@@ -161,5 +183,15 @@ describe('continent banding cross-language parity', () => {
         expect(src).toContain('CHEESE_MIN_DEPTH');
         // Gated by same flag as worm-tunnel (cave features gate).
         expect(src).toMatch(/GEN_FLAG_WORM_CAVES.*CHEESE_THRESH/s);
+    });
+
+    it('gen.wgsl: biomeFromTempHumid sampled per-column (not per-chunk)', () => {
+        // bug_hunt_39: was chunkCoord.x/z (per-chunk — biome boundaries snapped
+        // to chunk edges, hard 16-block transitions). Now per-column via colPos
+        // so strata blend at column resolution.
+        const src = readShader('gen.wgsl');
+        expect(src).toContain('biomeFromTempHumid(colPos.x, colPos.y)');
+        // Hard-chunk biome call removed.
+        expect(src).not.toContain('biomeFromTempHumid(chunkCoord.x, chunkCoord.z)');
     });
 });

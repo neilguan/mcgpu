@@ -50,6 +50,11 @@ BAND_OCEAN      = 1
 BAND_LAND       = 2
 BAND_MOUNTAIN   = 3
 
+# Width (in continent-noise units) of the transition zone between adjacent
+# bands. Smoothstep blends band surfaces across [T-W, T+W] → no hard cliff at
+# boundary. Keep W << |band gap| so blend is local; 0.05 → 5% of noise range.
+BAND_BLEND_WIDTH = 0.05
+
 
 def continent_band(c: float) -> int:
     if c < CONTINENT_DEEP_OCEAN_T:
@@ -59,6 +64,38 @@ def continent_band(c: float) -> int:
     if c < CONTINENT_LAND_T:
         return BAND_LAND
     return BAND_MOUNTAIN
+
+
+def band_blend_weights(c: float, W: float = BAND_BLEND_WIDTH) -> tuple[float, float, float, float]:
+    """Smoothstep weights for each band based on continent noise value.
+
+    Returns (w_deep_ocean, w_ocean, w_land, w_mountain). Sum to 1. Each transition
+    zone [T-W, T+W] uses smoothstep — no hard cliff at band boundary.
+    """
+    t1, t2, t3 = CONTINENT_DEEP_OCEAN_T, CONTINENT_OCEAN_T, CONTINENT_LAND_T
+    s1 = np.clip((c - (t1 - W)) / (2 * W), 0.0, 1.0)
+    s1 = s1 * s1 * (3.0 - 2.0 * s1)  # smoothstep
+    s2 = np.clip((c - (t2 - W)) / (2 * W), 0.0, 1.0)
+    s2 = s2 * s2 * (3.0 - 2.0 * s2)
+    s3 = np.clip((c - (t3 - W)) / (2 * W), 0.0, 1.0)
+    s3 = s3 * s3 * (3.0 - 2.0 * s3)
+    w_deep  = 1.0 - s1
+    w_ocean = s1 - s2
+    w_land  = s2 - s3
+    w_mount = s3
+    # Clamp negatives (smoothstep doesn't go negative but FP drift guard).
+    w_deep, w_ocean, w_land, w_mount = (max(0.0, w) for w in (w_deep, w_ocean, w_land, w_mount))
+    return w_deep, w_ocean, w_land, w_mount
+
+
+def blended_surface(c: float, source_sum: float) -> float:
+    """Weighted blend of all 4 band surfaces. Smoothstep avoids cliff edges."""
+    wd, wo, wl, wm = band_blend_weights(c)
+    s_deep  = SEA_LEVEL + CONTINENT_DEEP_OCEAN_FLOOR
+    s_ocean = SEA_LEVEL + CONTINENT_OCEAN_FLOOR
+    s_land  = source_sum  # TECTONIC_BASE_SURFACE = 0
+    s_mount = source_sum * CONTINENT_MOUNT_MULT
+    return wd * s_deep + wo * s_ocean + wl * s_land + wm * s_mount
 
 
 # ---- 3D cheese cave carve ----
@@ -112,6 +149,7 @@ def render_wgsl() -> str:
         f"const CONTINENT_OCEAN_FLOOR    : i32 = {CONTINENT_OCEAN_FLOOR};",
         f"const CONTINENT_DEEP_OCEAN_FLOOR: i32 = {CONTINENT_DEEP_OCEAN_FLOOR};",
         f"const CONTINENT_MOUNT_MULT     : f32 = {CONTINENT_MOUNT_MULT:.3f};",
+        f"const BAND_BLEND_WIDTH         : f32 = {BAND_BLEND_WIDTH:.3f};",
         "",
         f"const CHEESE_FREQ              : f32 = {CHEESE_FREQ:.6f};",
         f"const CHEESE_Y_SCALE           : f32 = {CHEESE_Y_SCALE:.3f};",
@@ -133,6 +171,20 @@ def render_wgsl() -> str:
         "    if (c < CONTINENT_OCEAN_T)      { return BAND_OCEAN; }",
         "    if (c < CONTINENT_LAND_T)       { return BAND_LAND; }",
         "    return BAND_MOUNTAIN;",
+        "}",
+        "",
+        "// tectonic: bandBlendWeights — smoothstep weights per band based on",
+        "// continent noise. Sum to 1. Replaces hard if/else cliff at boundaries.",
+        "fn bandBlendWeights(c: f32) -> vec4<f32> {",
+        "    let W = BAND_BLEND_WIDTH;",
+        "    let s1 = smoothstep(CONTINENT_DEEP_OCEAN_T - W, CONTINENT_DEEP_OCEAN_T + W, c);",
+        "    let s2 = smoothstep(CONTINENT_OCEAN_T      - W, CONTINENT_OCEAN_T      + W, c);",
+        "    let s3 = smoothstep(CONTINENT_LAND_T       - W, CONTINENT_LAND_T       + W, c);",
+        "    let wDeep  = 1.0 - s1;",
+        "    let wOcean = s1 - s2;",
+        "    let wLand  = s2 - s3;",
+        "    let wMount = s3;",
+        "    return vec4<f32>(max(0.0, wDeep), max(0.0, wOcean), max(0.0, wLand), max(0.0, wMount));",
         "}",
         "",
         "fn weatheringOffset(c: f32, band: i32) -> f32 {",
@@ -158,6 +210,25 @@ def verify() -> None:
     # Weathering: positive mult, threshold ≥ 0
     assert WEATHERING_MULT > 0
     assert 0 <= WEATHERING_THRESH < 1
+
+    # BAND_BLEND_WIDTH: must be smaller than half the gap between any two
+    # adjacent thresholds so blend zones don't overlap.
+    for lo, hi in [
+        (CONTINENT_DEEP_OCEAN_T, CONTINENT_OCEAN_T),
+        (CONTINENT_OCEAN_T,      CONTINENT_LAND_T),
+    ]:
+        assert 2 * BAND_BLEND_WIDTH < hi - lo, f"blend width {BAND_BLEND_WIDTH} overlaps gap {lo}..{hi}"
+
+    # Verify band weights sum to 1 at various c values.
+    for c in [-1.5, -0.8, -0.55, -0.5, -0.45, -0.2, 0.2, 0.25, 0.5, 0.7, 0.75, 1.5]:
+        weights = band_blend_weights(c)
+        wsum = sum(weights)
+        assert abs(wsum - 1.0) < 1e-5, f"c={c}: weights sum {wsum} != 1 ({weights})"
+        # All non-negative (smoothstep guarantee + max() floor).
+        for w in weights:
+            assert w >= 0.0
+    print(f"  blend width       = {BAND_BLEND_WIDTH}")
+    print(f"  band weight sum    = 1.0 verified at 12 sample c-values")
 
     # Band classification monotonic (lower c → deeper band id semantics).
     assert continent_band(-0.9) == BAND_DEEP_OCEAN

@@ -71,6 +71,7 @@ const CONTINENT_LAND_T           : f32 = 0.700;
 const CONTINENT_OCEAN_FLOOR      : i32 = -8;
 const CONTINENT_DEEP_OCEAN_FLOOR : i32 = -32;
 const CONTINENT_MOUNT_MULT       : f32 = 1.500;
+const BAND_BLEND_WIDTH           : f32 = 0.050;
 
 const CHEESE_FREQ                : f32 = 0.025000;
 const CHEESE_Y_SCALE             : f32 = 0.666;
@@ -96,6 +97,23 @@ fn continentBand(c: f32) -> i32 {
     if (c < CONTINENT_OCEAN_T)      { return BAND_OCEAN; }
     if (c < CONTINENT_LAND_T)       { return BAND_LAND; }
     return BAND_MOUNTAIN;
+}
+
+// tectonic: bandBlendWeights — smoothstep weights per band. Sum to 1.
+// Replaces hard if/else band switch — adjacent band surfaces now blend across
+// a [T−W, T+W] transition zone (BAND_BLEND_WIDTH). Kills the 14-block cliff at
+// ocean→land boundary (ocean y=54, land y=44+sum). Cross-language verified by
+// tools/verify_continent_bands.py.
+fn bandBlendWeights(c: f32) -> vec4<f32> {
+    let W = BAND_BLEND_WIDTH;
+    let s1 = smoothstep(CONTINENT_DEEP_OCEAN_T - W, CONTINENT_DEEP_OCEAN_T + W, c);
+    let s2 = smoothstep(CONTINENT_OCEAN_T      - W, CONTINENT_OCEAN_T      + W, c);
+    let s3 = smoothstep(CONTINENT_LAND_T       - W, CONTINENT_LAND_T       + W, c);
+    let wDeep  = 1.0 - s1;
+    let wOcean = s1 - s2;
+    let wLand  = s2 - s3;
+    let wMount = s3;
+    return vec4<f32>(max(0.0, wDeep), max(0.0, wOcean), max(0.0, wLand), max(0.0, wMount));
 }
 
 // tectonic: mountain_ridges/weathering.json borrow. Only applies in MOUNTAIN
@@ -257,23 +275,24 @@ fn main(
     let cRaw = perlin3(pContinent);
     let band = continentBand(cRaw);
 
-    var surfaceHeight: i32;
-    if (band == BAND_DEEP_OCEAN) {
-        surfaceHeight = SEA_LEVEL + CONTINENT_DEEP_OCEAN_FLOOR;
-    } else if (band == BAND_OCEAN) {
-        surfaceHeight = SEA_LEVEL + CONTINENT_OCEAN_FLOOR;
-    } else {
-        // Land or mountain: drive from 6-source sum.
-        var bandSum = sourceSum;
-        if (band == BAND_MOUNTAIN) {
-            bandSum = bandSum * CONTINENT_MOUNT_MULT;
-        }
-        surfaceHeight = TECTONIC_BASE_SURFACE + i32(bandSum);
-    }
+    // tectonic: blended surface — smoothstep across band thresholds. Each band
+    // has its own surface formula; weights sum to 1 so result is continuous.
+    // Bug_hunt_39: prior hard if/else produced 14-block cliff at ocean→land.
+    let weights = bandBlendWeights(cRaw);
+    let surfDeep  = f32(SEA_LEVEL + CONTINENT_DEEP_OCEAN_FLOOR);
+    let surfOcean = f32(SEA_LEVEL + CONTINENT_OCEAN_FLOOR);
+    let surfLand  = f32(TECTONIC_BASE_SURFACE) + sourceSum;
+    let surfMount = f32(TECTONIC_BASE_SURFACE) + sourceSum * CONTINENT_MOUNT_MULT;
+    var surfaceHeight = i32(
+        weights.x * surfDeep + weights.y * surfOcean
+        + weights.z * surfLand + weights.w * surfMount
+    );
 
     // tectonic: weatheringOffset — mountain-only peak erosion
     // (mountain_ridges/weathering.json borrow). Cuts sharp peaks into rolling
-    // highlands via |continent noise| spline. Only fires in MOUNTAIN band.
+    // highlands via |continent noise| spline. Only fires in MOUNTAIN band
+    // (still keyed off the discrete band id, not the blended weight — peaks
+    // only weather when mountain band dominates).
     surfaceHeight = surfaceHeight + i32(weatheringOffset(cRaw, band));
 
     // tectonic: erodeSurface — global weathering (existing erosion.json borrow).
@@ -282,9 +301,13 @@ fn main(
     surfaceHeight = erodeSurface(colPos, surfaceHeight);
 
     // go-crazy #2: GPU biome dispatch.
+    // bug_hunt_39: was chunkCoord.x/z (per-chunk sampling) → biome boundaries
+    // snapped to chunk edges (hard 16-block transitions). Now per-column: each
+    // (lx,lz) gets its own biome from temp/humid noise, so strata blend at
+    // column resolution. Visual: smooth beach↔plains↔forest transitions.
     var biomeId = ci.biomeId;
     if ((frame.genFlags & GEN_FLAG_TEMPHUMID_BIO) != 0u) {
-        biomeId = biomeFromTempHumid(chunkCoord.x, chunkCoord.z);
+        biomeId = biomeFromTempHumid(colPos.x, colPos.y);
     }
 
     // tectonic terrain shaping primitives (alive; reused by post-hoc cave/river
