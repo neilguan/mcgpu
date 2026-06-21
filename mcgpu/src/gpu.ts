@@ -382,8 +382,14 @@ export function zeroVertexCount(gpu: GpuResources, handle: number): void {
     gpu.device.queue.writeBuffer(gpu.chunkVertexCounts, handle * 4, zero);
 }
 
-// Zero the drawBuf header (drawCount=0) before finalize runs.
+// Zero the ENTIRE drawBuf (header + all cmd slots) before finalize runs.
+// bug_hunt_43: was only zeroing the 16-byte header. Stale DrawCmd entries
+// from last frame persisted in slots N..activeCount-1 when finalize wrote
+// fewer commands this frame → CPU drawIndirect loop rendered stale chunks.
+// Zeroing all cmds means stale slots have vertexCount=0 → drawIndirect draws
+// nothing. Cost: 46KB write/frame (trivial).
 export function zeroDrawCount(gpu: GpuResources): void {
-    const zero = new Uint32Array(4);  // drawCount + 3 pad u32s
+    const totalU32 = 4 + W.MAX_ACTIVE_CHUNKS * (W.DRAW_CMD_BYTES / 4);
+    const zero = new Uint32Array(totalU32);
     gpu.device.queue.writeBuffer(gpu.drawBuf, 0, zero);
 }
