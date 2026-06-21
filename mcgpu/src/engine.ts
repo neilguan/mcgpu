@@ -569,7 +569,7 @@ export class Engine {
         // at surfaceAnchorY=0 (chunkY 0..-5..2). Prewarm searched player-y ring
         // and found nothing → mirror stayed cold → findSpawnY returned null
         // forever → loader stuck at 100%.
-        const cy = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
+        const cy = W.worldToChunk(0);  // surface anchor; matches engine alloc
         // Search a 7x5x7 box around surface anchor (245 chunks); break on
         // first hit lacking mirror.
         for (let r = 0; r <= 3; r++) {
