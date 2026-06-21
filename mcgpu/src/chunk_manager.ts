@@ -220,7 +220,13 @@ export class ChunkManager {
     }
 
     // Build the per-frame job list for a given state transition.
-    // Returns the array of handles + a copy ready for SSBO upload.
+    // Returns the array of handles + a full MAX_ACTIVE_CHUNKS-length SSBO
+    // buffer with 0xFFFFFFFF padding. Finalize/gen/mesh shaders check
+    // `chunkIdx >= MAX_CHUNKS` to skip sentinel slots.
+    // bug_hunt_43: was returning exactly-sized array → writeBuffer only
+    // overwrote first N bytes → stale handles from prior frame lingered at
+    // tail when job list shrank → finalize wrote draw cmds for recycled
+    // handles → stale chunks rendered at old positions.
     buildJobList(fromState: number): { handles: number[]; ssbo: Uint32Array } {
         const handles: number[] = [];
         for (const [_, handle] of this.coordToHandle) {
@@ -228,7 +234,8 @@ export class ChunkManager {
                 handles.push(handle);
             }
         }
-        const ssbo = new Uint32Array(handles);
+        const ssbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
+        ssbo.set(handles);
         return { handles, ssbo };
     }
 
@@ -242,7 +249,8 @@ export class ChunkManager {
                 handles.push(handle);
             }
         }
-        const ssbo = new Uint32Array(handles);
+        const ssbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
+        ssbo.set(handles);
         return { handles, ssbo };
     }
 }

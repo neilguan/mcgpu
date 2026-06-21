@@ -137,7 +137,11 @@ describe('ChunkManager', () => {
         const generating = cm.buildJobList(W.CS_GENERATING);
         expect(generating.handles.length).toBe(1);
         expect(generating.handles).toContain(a);
-        expect(generating.ssbo.length).toBe(1);
+        // bug_hunt_43: ssbo padded to MAX_ACTIVE_CHUNKS with 0xFFFFFFFF sentinel
+        // to prevent stale handles in GPU buffer when job list shrinks.
+        expect(generating.ssbo.length).toBe(W.MAX_ACTIVE_CHUNKS);
+        expect(generating.ssbo[0]).toBe(a);
+        expect(generating.ssbo[1]).toBe(0xFFFFFFFF);
 
         const meshed = cm.buildJobList(W.CS_MESHED);
         expect(meshed.handles.length).toBe(1);
