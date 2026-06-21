@@ -83,10 +83,14 @@ async function main() {
         lastClickFrame = engine.frameCounter;
         if (e.button === 0) {
             // Left click: break.
-            engine.breakBlock();
+            const ok = engine.breakBlock();
+            if (ok) console.log(`[break] OK @ f${engine.frameCounter}`);
+            else console.log(`[break] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadback !== null}`);
         } else if (e.button === 2) {
             // Right click: place current hotbar block.
-            engine.placeBlock(W.HOTBAR[hotbarSlot]);
+            const ok = engine.placeBlock(W.HOTBAR[hotbarSlot]);
+            if (ok) console.log(`[place ${W.HOTBAR[hotbarSlot]}] OK @ f${engine.frameCounter}`);
+            else console.log(`[place] fail @ f${engine.frameCounter}: raycast=${!!engine.raycastVoxel()} mirror=${engine.cpuVoxels.size} inFlight=${engine.pendingReadback !== null}`);
         }
     });
 
@@ -182,6 +186,7 @@ async function main() {
                 `pitch: ${(camera.pitch * 180 / Math.PI).toFixed(1)}°\n` +
                 `fwd: ${f[0].toFixed(3)} ${f[1].toFixed(3)} ${f[2].toFixed(3)}\n` +
                 `alloc: ${engine.cm.coordToHandle.size}  gen:${p.genChunks} mesh:${p.meshChunks} active:${p.activeChunks}\n` +
+                `mirror: ${engine.cpuVoxels.size} cpu voxels (1 readback/${engine.pendingReadback !== null ? 'in-flight' : 'idle'})\n` +
                 `draw: ${p.drawCalls} calls, ~${(p.drawVerts / 1000).toFixed(0)}k verts (cap)\n` +
                 `cpu: ${ms(p.cpuFrameUs)} (alloc ${ms(p.allocUs)} jobL ${ms(p.jobListUs)} up ${ms(p.uploadUs)} bg ${ms(p.bindGroupUs)} ubo ${ms(p.uboUs)} enc ${ms(p.encodeUs)} sub ${ms(p.submitUs)})\n` +
                 `hotbar[${hotbarSlot}]: ${W.HOTBAR[hotbarSlot]}`;

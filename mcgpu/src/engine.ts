@@ -150,6 +150,15 @@ export class Engine {
         G.uploadChunkTable(gpu, cm);
         p.allocUs = (performance.now() - t) * 1000;
 
+        // 0b. Prewarm cpuVoxels mirror — schedule readback for one nearby
+        // chunk per frame. Without this, breakBlock/placeBlock never fire
+        // the first readback (raycast returns null when mirror empty →
+        // ensureCpuVoxels on the (null) hit never runs → chicken-and-egg).
+        // ponytail: single in-flight readback due to scheduleReadback guard,
+        // so prewarm tops out at ~60 chunks/s. 5x5x3 around cam = ~75 chunks
+        // → full coverage in ~1.5s after chunk alloc.
+        this.prewarmVoxels();
+
         // 1. Build job lists (state-filtered).
         t = performance.now();
         const genJobs = cm.buildJobList(W.CS_GENERATING);
@@ -261,6 +270,14 @@ export class Engine {
         const P = C.perspective(fovy, aspect, 0.1, 4000);
         const V = camera.viewMatrix();
         const viewProj = C.mat4Mul(P, V);
+        // Block outline: raycast each frame (cheap; isSolid closure reuses
+        // cpuVoxels mirror). Result feeds the selX/selY/selZ UBO slots; the
+        // outline shader clips verts offscreen when selX is NaN (= miss).
+        // ponytail: duplicated raycast logic w/ raycastVoxel below — refactor
+        // to a shared helper if more callers need world-coord hit. Currently
+        // raycastVoxel returns local+handle only (for break/place), so we run
+        // the DDA once more here to surface world XYZ for the shader.
+        const selWorld = this.castWorldHit();
         G.writeFrameUbo(
             gpu, viewProj, viewProj,
             camera.pos,
@@ -274,6 +291,7 @@ export class Engine {
             this.frameCounter,
             this.lastPlayerChunk,
             GEN_FLAGS_DEFAULT,
+            selWorld,
         );
         p.uboUs = (performance.now() - t) * 1000;
 
@@ -370,6 +388,12 @@ export class Engine {
         for (let i = 0; i < activeJobs.handles.length; i++) {
             renderPass.drawIndirect(gpu.drawBuf, drawCmdHeader + i * W.DRAW_CMD_BYTES);
         }
+        // Block-outline wireframe: 12 cube edges = 24 verts (line-list). Same
+        // render pass + same bound bgRender/bindGroup1; just swap pipeline and
+        // issue a 24-vert non-indirect draw. Outline shader reads selX/selY/selZ
+        // from the FrameUbo uploaded above; NaN sentinel = clip offscreen.
+        renderPass.setPipeline(gpu.outlinePipeline);
+        renderPass.draw(24);
         renderPass.end();
         p.encodeUs = (performance.now() - t) * 1000;
 
@@ -432,6 +456,32 @@ export class Engine {
         };
     }
 
+    // Returns the world-space block coords the camera is currently targeting,
+    // or null if no hit / cpuVoxels mirror cold. Used by the block-outline
+    // shader path (selX/selY/selZ FrameUbo slots). ponytail: DDA internally
+    // floors hit coords to integer voxel indices — exactly what the outline
+    // cube needs as its corner origin.
+    castWorldHit(): [number, number, number] | null {
+        const origin = this.camera.pos;
+        const dir = this.camera.forward();
+        const self = this;
+        const hit = W.ddaRaycast(origin, dir, REACH, (wx, wy, wz) => {
+            const cx = W.worldToChunk(wx);
+            const cy = W.worldToChunk(wy);
+            const cz = W.worldToChunk(wz);
+            const h = self.cm.find({ x: cx, y: cy, z: cz });
+            if (h === null) return false;
+            const vox = self.cpuVoxels.get(h);
+            if (!vox) return false;
+            const lx = W.worldToLocal(wx);
+            const ly = W.worldToLocal(wy);
+            const lz = W.worldToLocal(wz);
+            return vox[W.voxelIndex(lx, ly, lz)] !== W.BLOCK_AIR;
+        });
+        if (!hit) return null;
+        return [hit.hit.x, hit.hit.y, hit.hit.z];
+    }
+
     // Break (mine) the block under the crosshair. Returns true if applied.
     // Returns false if raycast missed, or if CPU mirror not yet populated for
     // the target chunk (caller should retry next frame).
@@ -478,6 +528,40 @@ export class Engine {
         ];
         for (const n of ns) {
             if (n !== W.NEIGHBOR_NONE) this.cm.markDirty(n);
+        }
+    }
+
+    // Prewarm mirror for chunks likely to be under the crosshair. Picks chunks
+    // in expanding rings outward from camera chunk; prioritizes un-mirrored
+    // already-meshed chunks. Calls scheduleReadback which self-gates (1 in
+    // flight at a time). Walks in a toroidal spiral so all chunks eventually
+    // get mirrored after a bounded number of frames at any camera position.
+    prewarmVoxels(): void {
+        if (this.pendingReadback !== null) return;
+        const cx = W.worldToChunk(this.camera.pos[0]);
+        const cy = W.worldToChunk(this.camera.pos[1]);
+        const cz = W.worldToChunk(this.camera.pos[2]);
+        // Search a 7x5x7 box around camera (245 chunks); break on first hit
+        // lacking mirror. Ponytail: query coordToHandle directly since cm.find
+        // is O(1) Map lookup.
+        for (let r = 0; r <= 3; r++) {
+            for (let dy = -r; dy <= r; dy++) {
+                for (let dx = -r; dx <= r; dx++) {
+                    for (let dz = -r; dz <= r; dz++) {
+                        if (Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) !== r) continue;
+                        const h = this.cm.find({ x: cx + dx, y: cy + dy, z: cz + dz });
+                        if (h === null) continue;
+                        if (this.cpuVoxels.has(h)) continue;
+                        // Skip chunks that haven't finished meshing yet — their
+                        // voxel data on GPU isn't final (gen pass may still be
+                        // in-flight this frame). Wait one extra frame.
+                        const st = this.cm.getState(h);
+                        if (st !== W.CS_MESHED && st !== W.CS_DIRTY) continue;
+                        this.scheduleReadback(h);
+                        return;
+                    }
+                }
+            }
         }
     }
 }

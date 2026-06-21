@@ -169,9 +169,12 @@ export const FU_OFFSET = {
     playerChunkY:   50,
     playerChunkZ:   51,
     genFlags:       52,
-    _pad0:          53,
-    _pad1:          54,
-    _pad2:          55,
+    // Block outline: integer world coords of the targeted voxel. NaN triples
+    // signal "no current selection" — outline shader clips verts offscreen.
+    // Reuses 3 of the 4 UBO trailing pad slots; FRAME_UBO_BYTES stays 224.
+    selX:           53,
+    selY:           54,
+    selZ:           55,
 };
 export const FRAME_UBO_U32 = 56;  // 224 / 4
 

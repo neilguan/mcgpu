@@ -12,10 +12,20 @@
           background: rgba(0,0,0,0.6); padding: 6px 8px; border-radius: 3px;
           white-space: pre; pointer-events: none; }
     #f3.hidden { display: none; }
+    /* MC-vanilla crosshair. mix-blend-mode: difference flips pixel color so the
+       plus is visible on any backdrop (white on black, black on white). No JS. */
+    #crosshair { position: fixed; left: 50%; top: 50%; width: 22px; height: 22px;
+                 margin: -11px 0 0 -11px; pointer-events: none;
+                 mix-blend-mode: difference; }
+    #crosshair::before, #crosshair::after { content: ''; position: absolute;
+                 background: #fff; }
+    #crosshair::before { left: 3px; right: 3px; top: 10px; height: 2px; }
+    #crosshair::after  { top: 3px; bottom: 3px; left: 10px; width: 2px; }
   </style>
 </head>
 <body>
   <canvas id="gpu"></canvas>
+  <div id="crosshair"></div>
   <pre id="status"></pre>
   <pre id="f3" class="hidden"></pre>
   <script type="module" src="/src/main.ts"></script>

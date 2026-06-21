@@ -172,9 +172,12 @@ struct FrameUbo {
     playerChunkY:   i32,
     playerChunkZ:   i32,
     genFlags:       u32,  // bit0=simplex, bit1=tempHumidBiome, bit2=wormCaves
-    _pad0:          u32,
-    _pad1:          u32,
-    _pad2:          u32,
+    // Rendered block outline (engine.raycastVoxel result; NaN = no selection).
+    // ponytail: reuses 3 of the 4 trailing u32 pad slots in FrameUbo — byte
+    // size stays 224 and FU_OFFSET.test pins the offset.
+    selX:           f32,
+    selY:           f32,
+    selZ:           f32,
 };
 
 @group(1) @binding(0) var<uniform> frame: FrameUbo;

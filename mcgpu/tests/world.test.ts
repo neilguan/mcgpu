@@ -68,6 +68,16 @@ describe('struct byte sizes match WGSL layout', () => {
         expect(W.FRAME_UBO_U32).toBe(56);
     });
 
+    it('FrameUbo FU_OFFSET renames _pad0/1/2 -> selX/selY/selZ (outline)', () => {
+        // Reusing the 3 trailing u32 pad slots for block-selection world XYZ.
+        // Byte size stays 224; only field names change. Regression test
+        // catches silent revertions to _pad0/_pad1/_pad2.
+        expect(W.FU_OFFSET.genFlags).toBe(52);
+        expect(W.FU_OFFSET.selX).toBe(53);
+        expect(W.FU_OFFSET.selY).toBe(54);
+        expect(W.FU_OFFSET.selZ).toBe(55);
+    });
+
     it('BlockInfoSsbo = 32B (8 u32 fields)', () => {
         expect(W.BLOCK_INFO_U32).toBe(8);
         expect(W.BLOCK_INFO_BYTES).toBe(32);
@@ -163,6 +173,31 @@ describe('pure helpers', () => {
             // Round-trip: worldToChunk(p) * 16 + worldToLocal(p) === p
             const reconstructed = W.worldToChunk(p) * W.CHUNK_DIM + local;
             expect(reconstructed).toBe(p);
+        }
+    });
+
+    it('ddoRaycast hit field is integer voxel coords (outline cube origin)', () => {
+        // Outline shader uses the ddaRaycast hit.{x,y,z} directly as cube
+        // corner origin. ddaRaycast must floor the voxel grid cell so the
+        // outline cube sits exactly on the targeted voxel.
+        // Simple solid: any voxel with floor coords matching the cubic
+        // boundary at x=0 forms a hit. Place a solid at (0,0,0)..(1,1,1).
+        const cases: Array<[number, number, number, number, number, number]> = [
+            // origin_x, origin_y, origin_z, dir_x, dir_y, dir_z
+            [0.5, 0.5, 0.5, 1, 0, 0],   // shot +X from inside the cube → first solid voxel boundary
+            [0.5, 0.5, 0.5, 0, 1, 0],
+            [0.5, 0.5, 0.5, 0, 0, 1],
+        ];
+        for (const [ox, oy, oz, dx, dy, dz] of cases) {
+            const hit = W.ddaRaycast([ox, oy, oz], [dx, dy, dz], 10, (x, y, z) => {
+                // Solid at x>=1 or y>=1 or z>=1
+                return x >= 1 || y >= 1 || z >= 1;
+            });
+            expect(hit).not.toBeNull();
+            // Hit voxel coords are integers (floor of cell boundary crossed).
+            expect(Number.isInteger(hit!.hit.x)).toBe(true);
+            expect(Number.isInteger(hit!.hit.y)).toBe(true);
+            expect(Number.isInteger(hit!.hit.z)).toBe(true);
         }
     });
 

@@ -17,12 +17,14 @@ import meshRaw from '../shaders/mesh.wgsl?raw';
 import finalizeRaw from '../shaders/finalize.wgsl?raw';
 import vertRaw from '../shaders/vert.wgsl?raw';
 import fragRaw from '../shaders/frag.wgsl?raw';
+import outlineRaw from '../shaders/outline.wgsl?raw';
 
 const GEN_SHADER = `${commonRaw}\n${noiseRaw}\n${biomeRaw}\n${genRaw}`;
 const MESH_SHADER = `${commonRaw}\n${meshRaw}`;
 const FINALIZE_SHADER = `${commonRaw}\n${finalizeRaw}`;
 const VERT_SHADER = `${commonRaw}\n${vertRaw}`;
 const FRAG_SHADER = `${commonRaw}\n${fragRaw}`;
+const OUTLINE_SHADER = `${commonRaw}\n${outlineRaw}`;
 
 export interface GpuResources {
     device: GPUDevice;
@@ -53,6 +55,7 @@ export interface GpuResources {
     meshPipeline: GPUComputePipeline;
     finalizePipeline: GPUComputePipeline;
     renderPipeline: GPURenderPipeline;
+    outlinePipeline: GPURenderPipeline;
     // Block registry
     blockRegistry: B.BlockRegistry;
 }
@@ -87,9 +90,11 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     const voxelArenaBytes = Math.ceil(voxelBytes / 4) * 4;
 
     // SSBO allocations
+    // bug_hunt_9: voxelArena needs COPY_SRC for break/place readback
+    // (copyBufferToBuffer requires COPY_SRC on source buffer).
     const voxelArena = device.createBuffer({
         size: voxelArenaBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
     const chunkTable = device.createBuffer({
         size: W.MAX_CHUNKS * W.CHUNK_INFO_BYTES,
@@ -216,6 +221,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     // VsOut struct is declared in common.wgsl so both see the same type.
     const vertModule = device.createShaderModule({ code: VERT_SHADER });
     const fragModule = device.createShaderModule({ code: FRAG_SHADER });
+    const outlineModule = device.createShaderModule({ code: OUTLINE_SHADER });
 
     // Diagnostic: dump WGSL compilation errors/warnings to console.
     // ponytail: gate by query string ?debugshaders so prod is silent.
@@ -223,7 +229,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     if (debugShaders) {
         for (const [name, mod] of [
             ['gen', genModule], ['mesh', meshModule], ['finalize', finalizeModule],
-            ['vert', vertModule], ['frag', fragModule],
+            ['vert', vertModule], ['frag', fragModule], ['outline', outlineModule],
         ] as const) {
             const info = await mod.getCompilationInfo();
             for (const m of info.messages) {
@@ -253,6 +259,20 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
         fragment: { module: fragModule, entryPoint: 'main', targets: [{ format }] },
     });
 
+    // Outline pipeline: line-list, no cull, depthCompare 'less-equal' so the
+    // wireframe shows even at equal depth (slightly inflated cube edges
+    // overlap terrain depth but still pass 'lequal'). depthWriteEnabled=false
+    // so outline doesn't pollute depth for later passes.
+    // Shares pipelineLayoutRender / bgRender so the same bind groups bound for
+    // the world pipeline satisfy outline — outline only reads FrameUbo.
+    const outlinePipeline = device.createRenderPipeline({
+        layout: pipelineLayoutRender,
+        vertex: { module: outlineModule, entryPoint: 'vs' },
+        primitive: { topology: 'line-list' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+        fragment: { module: outlineModule, entryPoint: 'fs', targets: [{ format }] },
+    });
+
     // Depth texture for render pass.
     // ponytail: stored on context.canvas size; recreated on resize in main.ts.
 
@@ -263,7 +283,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
         atlasTexture, atlasSampler,
     bgLayout0, bgLayout1,
     bindGroup0, bindGroup1, bgRender,
-    genPipeline, meshPipeline, finalizePipeline, renderPipeline,
+    genPipeline, meshPipeline, finalizePipeline, renderPipeline, outlinePipeline,
     blockRegistry,
     };
 }
@@ -285,6 +305,7 @@ export function writeFrameUbo(
     frameCounter: number,
     playerChunk: [number, number, number],
     genFlags: number,
+    selected: [number, number, number] | null,
 ): void {
     const buf = new ArrayBuffer(W.FRAME_UBO_BYTES);
     const u32 = new Uint32Array(buf);
@@ -321,6 +342,18 @@ export function writeFrameUbo(
     u32[W.FU_OFFSET.playerChunkY] = playerChunk[1];
     u32[W.FU_OFFSET.playerChunkZ] = playerChunk[2];
     u32[W.FU_OFFSET.genFlags] = genFlags;
+    // Selection coords: 1e9 sentinel when no hit (outline shader clips verts).
+    // ponytail: WGSL has no isnan() builtin; use finite sentinel large enough
+    // to be unreachable by any valid world coord (far-plane is 4000).
+    if (selected === null) {
+        f32[W.FU_OFFSET.selX] = 1.0e9;
+        f32[W.FU_OFFSET.selY] = 1.0e9;
+        f32[W.FU_OFFSET.selZ] = 1.0e9;
+    } else {
+        f32[W.FU_OFFSET.selX] = selected[0];
+        f32[W.FU_OFFSET.selY] = selected[1];
+        f32[W.FU_OFFSET.selZ] = selected[2];
+    }
 
     gpu.device.queue.writeBuffer(gpu.frameUbo, 0, buf);
 }
