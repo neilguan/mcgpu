@@ -239,7 +239,7 @@ fn main(
             for (var w: i32 = 0; w < 8; w = w + 1) {
                 let seed = vec3<i32>(w * 31 + 7, w * 17 + 3, w * 13 + 5);
                 let wormPos = vec3<f32>(wpos) * WORM_FREQ + vec3<f32>(f32(seed.x), f32(seed.y), f32(seed.z));
-                let n = simplex3(wormPos);
+                let n = perlin3(wormPos);
                 // Carve if within radius of worm tunnel centerline (n near 0).
                 if (abs(n) < 0.06) {
                     blockId = BLOCK_AIR;
