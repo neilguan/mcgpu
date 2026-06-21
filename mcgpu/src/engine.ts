@@ -9,7 +9,17 @@ import * as C from './camera';
 import * as CM from './chunk_manager';
 import * as G from './gpu';
 
-export const RENDER_RADIUS = 8;        // tier 0 cube radius around player (chunks)
+export const RENDER_RADIUS = 7;        // tier 0 cube radius around player (chunks)
+// ponytail: r=7 (15² cols) × 9 vertical levels = 2025 ≤ MAX_CHUNKS=2048.
+// Was r=8 × 7 levels = 2023 (no vertical headroom, ceiling at worldY=31).
+// r=7 buys 32-block view distance for +64-block build ceiling. Upgrade
+// path: dynamic Y-allocation following player once MAX_CHUNKS raised.
+export const TECTONIC_BASE_SURFACE_WORLD = 0;  // mirror of gen.wgsl TECTONIC_BASE_SURFACE
+// Initial camera Y before spawn resolves. Must be above any terrain peak
+// (valleys ~14, mean ~44, peaks ~94) so density-function water/ground never
+// embeds the camera. findSpawnY scans chunks below this, snaps player to
+// (max block Y + 1) once cpuVoxels mirror warms.
+export const TECTONIC_SURFACE_HEADROOM = 100;
 export const GEN_FLAGS_DEFAULT =
     W.GEN_FLAG_USE_SIMPLEX | W.GEN_FLAG_TEMPHUMID_BIO | W.GEN_FLAG_WORM_CAVES;
 export const REACH = 6.0;  // block interaction distance (world units)
@@ -120,7 +130,7 @@ export class Engine {
     // ring to be considered "ready". Used by the loader overlay.
     expectedChunkCount(): number {
         const r = RENDER_RADIUS;
-        return (2 * r + 1) * (2 * r + 1) * 7;  // 7 = dy -5..1
+        return (2 * r + 1) * (2 * r + 1) * 9;  // 9 = dy -5..3
     }
 
     // Count chunks in a given state. Used for loader progress (meshed count).
@@ -148,14 +158,10 @@ export class Engine {
         const r = RENDER_RADIUS;
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
-                // ponytail: shift dy window down 1 chunk so chunks BELOW the
-                // surface get allocated (was -2..2 which only covered surface
-                // + air above). With surface mean ~44 and player at chunkY=4,
-                // -3..1 covers chunkY 1..5 = worldY 16..95.
-                // bug_hunt_11: previously only chunkY=2 (surface) was solid,
-                // chunkY=1 (deep stone) was unallocated → side-view showed a
-                // 5-block strip of grass+dirt+1stone then void beneath.
-                for (let dy = -3; dy <= 1; dy++) {
+                // ponytail: -5..3 allocates 9 vertical chunks anchored to
+                // surface = worldY -80..63 (deep caves + surface + 32-block
+                // build ceiling above prior y=31 cap).
+                for (let dy = -5; dy <= 3; dy++) {
                     this.cm.allocate(
                         { x: playerChunk[0] + dx, y: playerChunk[1] + dy, z: playerChunk[2] + dz },
                         0,  // detailLevel 0 near player
@@ -441,7 +447,7 @@ export class Engine {
     // if no hit within REACH, or if any chunk along the ray lacks CPU voxels
     // (caller should retry next frame after readback finishes).
     raycastVoxel(): { hitHandle: number; hitLx: number; hitLy: number; hitLz: number;
-                      prevHandle: number; prevLx: number; prevLy: number; prevLz: number } | null {
+                      prevHandle: number | null; prevLx: number; prevLy: number; prevLz: number } | null {
         const origin = this.camera.pos;
         const dir = this.camera.forward();
         // ponytail: closure captures `this` — needed because isSolid callback
@@ -462,12 +468,14 @@ export class Engine {
         });
         if (!hit) return null;
         // Resolve prev voxel's chunk handle (could differ from hit chunk if hit
-        // is on a chunk boundary).
+        // is on a chunk boundary). prev may be null when the air block above
+        // the hit is in an unallocated chunk (e.g. clicking top-of-world from
+        // above — prev is y=64 in chunk dy=4, not allocated). breakBlock only
+        // needs hitHandle; placeBlock checks prevHandle separately.
         const pcx = W.worldToChunk(hit.prev.x);
         const pcy = W.worldToChunk(hit.prev.y);
         const pcz = W.worldToChunk(hit.prev.z);
         const prevHandle = this.cm.find({ x: pcx, y: pcy, z: pcz });
-        if (prevHandle === null) return null;
         const hitCx = W.worldToChunk(hit.hit.x);
         const hitCy = W.worldToChunk(hit.hit.y);
         const hitCz = W.worldToChunk(hit.hit.z);
@@ -531,6 +539,7 @@ export class Engine {
     placeBlock(blockId: number): boolean {
         const hit = this.raycastVoxel();
         if (!hit) return false;
+        if (hit.prevHandle === null) return false;  // air block above hit in unallocated chunk
         const vox = this.ensureCpuVoxels(hit.prevHandle);
         if (!vox) return false;
         // Don't overwrite existing solid (shouldn't happen since prev was an
@@ -577,9 +586,9 @@ export class Engine {
         const cy = W.worldToChunk(0);  // surface anchor; matches engine alloc
         // bug_hunt_16: prewarm dy was -3..+3 (7 levels) but findSpawnY scans
         // dy -5..+2 (8 levels). Bottom two chunk rows stayed cold → spawn
-        // never resolved. Aligned: prewarm dy -5..+2, dx/dz still ±3.
+        // never resolved. Aligned: prewarm dy -5..+3, dx/dz still ±3.
         for (let r = 0; r <= 3; r++) {
-            for (let dy = -5; dy <= 2; dy++) {
+            for (let dy = -5; dy <= 3; dy++) {
                 for (let dx = -r; dx <= r; dx++) {
                     for (let dz = -r; dz <= r; dz++) {
                         // shell constraint applies to x/z only; dy is fixed
@@ -605,14 +614,14 @@ export class Engine {
     findSpawnY(worldX: number, worldZ: number, radius: number = 2): number | null {
         const cx = W.worldToChunk(worldX);
         const cz = W.worldToChunk(worldZ);
+        // bug_hunt_13: anchor vertical scan to surface, not player Y (player
+        // hovers high during spawn resolution). Scan chunkY -5..3 from surface.
+        const surfaceAnchorY = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         let maxY: number | null = null;
         for (let dz = -radius; dz <= radius; dz++) {
             for (let dx = -radius; dx <= radius; dx++) {
-                // Find chunk handle for each XZ in this column stack — need
-                // the highest Y across all allocated vertical chunks here.
-                // Walk the column's cube handles (vertical stack).
-                for (let dy = -5; dy <= 2; dy++) {
-                    const h = this.cm.find({ x: cx + dx, y: dy, z: cz + dz });
+                for (let dy = -5; dy <= 3; dy++) {
+                    const h = this.cm.find({ x: cx + dx, y: surfaceAnchorY + dy, z: cz + dz });
                     if (h === null) continue;
                     const vox = this.cpuVoxels.get(h);
                     if (!vox) return null;  // mirror cold — retry next frame
