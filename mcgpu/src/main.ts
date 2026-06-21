@@ -25,8 +25,10 @@ async function main() {
         return;
     }
 
-    const camera = new C.Camera([0, 70, 0], 0, -0.3);
+    const camera = new C.Camera([0, 250, 0], 0, -0.3);  // start high, drop to surface
     const engine = new Engine(gpu, camera);
+
+    let spawnResolved = false;
 
     // ---- Input ----
     const keysDown = new Set<string>();
@@ -165,6 +167,20 @@ async function main() {
         const dt = Math.min(0.1, (now - lastT) / 1000);
         updateFps(now);
         lastT = now;
+
+        // Poll for spawn Y until chunks+mirror ready, then drop player.
+        // ponytail: simple polling each frame — findSpawnY returns null while
+        // cpuVoxels mirror is cold. Once it returns a real Y, snap player
+        // above surface + 1 block for safety margin.
+        if (!spawnResolved) {
+            const spawnY = engine.findSpawnY(camera.pos[0], camera.pos[2], 2);
+            if (spawnY !== null) {
+                camera.pos = [camera.pos[0], spawnY + 2, camera.pos[2]];
+                spawnResolved = true;
+                console.log(`[spawn] resolved y=${spawnY + 2}`);
+            }
+        }
+
         camera.step(translateInput(), dt);
         engine.renderFrame();
 
