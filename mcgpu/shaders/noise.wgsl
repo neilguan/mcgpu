@@ -158,6 +158,22 @@ fn noise3(p: vec3<f32>, octaves: i32) -> f32 {
     return fbm(p, octaves, 2.0, 0.5);
 }
 
+// tectonic: Invert density function — ported from tectonic/.../Invert.java
+// (transform(v) = 1.0 / v). The mod guards via numeric min/max projected to
+// ±infinity when the input range straddles zero; here we instead bound input
+// via abs() to stay WGSL-safe (no infinities on GPU, no div-by-zero UB).
+// Returns [0,1]: peaks at 1 where v crosses zero, decays monotonically to 0
+// as |v| grows. Use case: derive a "valley" channel from the SAME underlying
+// noise source as ridges, with valleys forming along zero-crossings of the
+// raw noise = the transition zone between "ridge" and "anti-ridge" regions.
+// ponytail: bounded-inverse form, not literal 1/v — keeps WGSL finite + the
+// valley-from-ridge split still works (which is the structural pattern from
+// the mod). Upgrade: real 1/v with NaN/Inf passthrough if a future use case
+// needs the mod's exact unbounded behavior.
+fn tectonicInvert(v: f32) -> f32 {
+    return 1.0 / (1.0 + abs(v) * 10.0);
+}
+
 // tectonic terrain shaping: domain-warp (multi-source noise tilted by height-limit
 // modifiers). warp returns noise sampled at warped coords.
 // ponytail: warp_amp + warp_freq hardcoded constants. Upgrade: parametrize
