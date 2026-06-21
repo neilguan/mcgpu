@@ -67,14 +67,31 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('No WebGPU adapter');
+    // Log adapter.limits so user can verify GPU caps.
+    // ponytail: requiredLimits asks adapter for at least these caps. Adapter
+    // may grant more (always reports maximum-supported values via adapter.limits).
+    const al = adapter.limits;
+    console.log(
+        `[gpu] adapter.limits: maxBufferSize=${al.maxBufferSize} (${(al.maxBufferSize / 1024 / 1024 / 1024).toFixed(2)}GiB) ` +
+        `maxStorageBufferBindingSize=${al.maxStorageBufferBindingSize} (${(al.maxStorageBufferBindingSize / 1024 / 1024 / 1024).toFixed(2)}GiB)`);
+    const vertexSSBOBytes = W.MAX_VERTS * W.CHUNK_VERTEX_BYTES;
+    if (vertexSSBOBytes > al.maxBufferSize) {
+        throw new Error(
+            `vertexSSBO needs ${vertexSSBOBytes} bytes but adapter maxBufferSize=${al.maxBufferSize}. ` +
+            `Lower MAX_ACTIVE_CHUNKS (currently ${W.MAX_ACTIVE_CHUNKS}) in src/world.ts.`);
+    }
+    if (vertexSSBOBytes > al.maxStorageBufferBindingSize) {
+        throw new Error(
+            `vertexSSBO needs ${vertexSSBOBytes} bytes but adapter maxStorageBufferBindingSize=${al.maxStorageBufferBindingSize}. ` +
+            `Lower MAX_ACTIVE_CHUNKS (currently ${W.MAX_ACTIVE_CHUNKS}) in src/world.ts.`);
+    }
     const device = await adapter.requestDevice({
         requiredFeatures: [],
         requiredLimits: {
-            // vertexSSBO (671MB) is bound as storage in mesh pass; must be ≤ cap.
-            maxStorageBufferBindingSize: W.MAX_VERTS * W.CHUNK_VERTEX_BYTES,
-            // Single largest buffer we create = vertexSSBO. Must be ≤ adapter
-            // maxBufferSize (1GB on RTX 3060 DX12 backend).
-            maxBufferSize: W.MAX_VERTS * W.CHUNK_VERTEX_BYTES,
+            // vertexSSBO (~2GiB) is bound as storage in mesh pass; bump cap.
+            maxStorageBufferBindingSize: vertexSSBOBytes,
+            // Single largest buffer we create = vertexSSBO. Adapter cap = 2GiB.
+            maxBufferSize: vertexSSBOBytes,
         },
     });
 
@@ -380,6 +397,36 @@ export function uploadChunkTable(gpu: GpuResources, cm: CM.ChunkManager): void {
 export function zeroVertexCount(gpu: GpuResources, handle: number): void {
     const zero = new Uint32Array(1);
     gpu.device.queue.writeBuffer(gpu.chunkVertexCounts, handle * 4, zero);
+}
+
+// bug_hunt_46: batched version. Was one writeBuffer per mesh job (=N calls ×
+// ~50μs CPU overhead = 300+ms at cube=6553). Single writeBuffer of N u32s at
+// the same offsets via Uint32Array.then('sparse write'). ponytail: WebGPU
+// queue.writeBuffer needs contiguous range — but chunkVertexCounts is indexed
+// by handle (slot index), handles are non-contiguous. So this batches by sort-
+// +contiguous-run detection. For typical frame (meshJobs[] handles clustered
+// by allocation order), runs are long. Worst case (scattered handles) falls
+// back to per-handle, same as before.
+export function zeroVertexCountsBatch(gpu: GpuResources, handles: number[]): void {
+    if (handles.length === 0) return;
+    // Sort + find contiguous runs to write in one call.
+    const sorted = handles.slice().sort((a, b) => a - b);
+    let runStart = sorted[0];
+    let runLen = 1;
+    const flush = (start: number, len: number) => {
+        const zeros = new Uint32Array(len);
+        gpu.device.queue.writeBuffer(gpu.chunkVertexCounts, start * 4, zeros);
+    };
+    for (let i = 1; i < sorted.length; i++) {
+        if (sorted[i] === sorted[i - 1] + 1) {
+            runLen++;
+        } else {
+            flush(runStart, runLen);
+            runStart = sorted[i];
+            runLen = 1;
+        }
+    }
+    flush(runStart, runLen);
 }
 
 // Zero the ENTIRE drawBuf (header + all cmd slots) before finalize runs.

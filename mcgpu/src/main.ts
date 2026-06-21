@@ -80,6 +80,11 @@ async function main() {
             // Chrome find-in-page from opening.
             e.preventDefault();
             toggleDebug();
+        } else if (e.code === 'KeyB') {
+            // ponytail: reset bench counters + log prior throughput to console.
+            const before = engine.benchReport();
+            engine.resetBench();
+            console.log(`[bench] reset f${engine.frameCounter} (was: gen ${before.genPerSec}/s, mesh ${before.meshPerSec}/s, ${before.totalGen}+${before.totalMesh} chunks in ${(before.elapsedMs / 1000).toFixed(1)}s)`);
         }
     });
     function toggleDebug() {
@@ -194,9 +199,26 @@ async function main() {
         }
     }
 
+    // Frame-time percentiles (1% low = worst 1% of frames). Capped FPS hides
+    // perf changes; 1% low surfaces stutter. Update each frame.
+    let frameMsAvg = 0;
+    let frameMsP1 = 0;     // 1% low (worst 99th percentile frame time)
+    let frameMsMedian = 0;
+    function updateFrameMs(): void {
+        if (frameTimes.length === 0) return;
+        const sorted = frameTimes.slice().sort((a, b) => a - b);
+        const last = sorted[sorted.length - 1];
+        frameMsAvg = last;  // most recent frame
+        const p1Idx = Math.floor(sorted.length * 0.99);
+        frameMsP1 = sorted[Math.min(p1Idx, sorted.length - 1)];
+        const medIdx = Math.floor(sorted.length / 2);
+        frameMsMedian = sorted[medIdx];
+    }
+
     function loop(now: number): void {
         const dt = Math.min(0.1, (now - lastT) / 1000);
         updateFps(now);
+        updateFrameMs();
         lastT = now;
 
         // Drive engine every frame — GPU chunk gen + mesh happens here even
@@ -249,18 +271,28 @@ async function main() {
             ];
             const p = engine.perf;
             const ms = (us: number) => (us / 1000).toFixed(2) + 'ms';
+            const br = engine.benchReport();
+            // 144fps cap = 6.94ms budget. Show percentile frame time so
+            // VSync doesn't hide perf changes. 1% low > 7ms = dropping frames.
+            const budget = 6.94;
+            const pct = (v: number, b: number) => v <= b ? `${v.toFixed(2)}ms` : `${v.toFixed(2)}ms!`;
+            const visRatio = p.activeChunks > 0
+                ? `${(100 * p.drawCalls / p.activeChunks).toFixed(0)}%`
+                : '0%';
             f3.textContent =
-                `mcgpu — f${engine.frameCounter}  ${fps} fps\n` +
+                `mcgpu — f${engine.frameCounter}  ${fps} fps  ${pct(frameMsAvg, budget)} (med ${frameMsMedian.toFixed(2)}  1% ${frameMsP1.toFixed(2)})\n` +
                 `xyz: ${camera.pos[0].toFixed(2)} / ${camera.pos[1].toFixed(2)} / ${camera.pos[2].toFixed(2)}\n` +
                 `block: ${Math.floor(camera.pos[0])} / ${Math.floor(camera.pos[1])} / ${Math.floor(camera.pos[2])}\n` +
                 `chunk: ${pc[0]} / ${pc[1]} / ${pc[2]}\n` +
                 `facing: ${compass(camera.yaw)} (yaw ${(camera.yaw * 180 / Math.PI).toFixed(1)}°)\n` +
                 `pitch: ${(camera.pitch * 180 / Math.PI).toFixed(1)}°\n` +
                 `fwd: ${f[0].toFixed(3)} ${f[1].toFixed(3)} ${f[2].toFixed(3)}\n` +
-                `alloc: ${engine.cm.coordToHandle.size}  gen:${p.genChunks} mesh:${p.meshChunks} active:${p.activeChunks}\n` +
+                `chunks: total=${engine.cm.coordToHandle.size} active(MESHED/DIRTY)=${p.activeChunks} visible=${p.drawCalls} (${visRatio} of active)\n` +
+                `gen this frame: ${p.genChunks}  mesh: ${p.meshChunks}\n` +
                 `mirror: ${engine.cpuVoxels.size} cpu voxels (${engine.pendingReadbacks.size} readbacks in-flight)\n` +
                 `draw: ${p.drawCalls} calls, ~${(p.drawVerts / 1000).toFixed(0)}k verts (cap)\n` +
                 `cpu: ${ms(p.cpuFrameUs)} (alloc ${ms(p.allocUs)} jobL ${ms(p.jobListUs)} up ${ms(p.uploadUs)} bg ${ms(p.bindGroupUs)} ubo ${ms(p.uboUs)} enc ${ms(p.encodeUs)} sub ${ms(p.submitUs)})\n` +
+                `bench: ${br.genPerSec} gen/s  ${br.meshPerSec} mesh/s  (total gen ${br.totalGen} mesh ${br.totalMesh}  ${(br.elapsedMs / 1000).toFixed(1)}s; B resets)\n` +
                 `hotbar[${hotbarSlot}]: ${W.HOTBAR[hotbarSlot]}`;
         }
 

@@ -13,8 +13,8 @@ const TILE_PX        : u32 = 16u;
 const CHUNK_DIM      : u32 = 16u;
 const CHUNK_VOL      : u32 = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
-const MAX_CHUNKS          : u32 = 8192u;  // arena slot pool (CubicChunks borrow: 32MB voxel arena)
-const MAX_ACTIVE_CHUNKS   : u32 = 2873u;  // vertex SSBO budget (caps full r=6 dy=17 = 2873 chunks; bug_hunt_17)
+const MAX_CHUNKS          : u32 = 16384u; // arena slot pool (voxelArena 256MB + heightmaps 16MB)
+const MAX_ACTIVE_CHUNKS   : u32 = 6553u;  // vertex SSBO budget (caps full r=9 dy=17 = 6137; adapter 2GiB cap)
 const MAX_VERTS_PER_CHUNK  : u32 = 16384u;  // bug_hunt_4: was 4096, overflowed silently
 const MAX_VERTS           : u32 = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 

@@ -6,8 +6,8 @@ import * as C from './camera';
 import * as CM from './chunk_manager';
 import * as G from './gpu';
 
-export const RENDER_RADIUS = 6;
-export const RENDER_RADIUS_Y = 8;
+export const RENDER_RADIUS = 9;        // 2.13x baseline (was 6). cube=19·19·17=6137 ≤ pool 6553.
+export const RENDER_RADIUS_Y = 8;      // 1x baseline (kept). raised to fit pool exactly.
 export const TECTONIC_BASE_SURFACE_WORLD = 0;
 export const TECTONIC_SURFACE_HEADROOM = 100;
 export const GEN_FLAGS_DEFAULT =
@@ -56,12 +56,41 @@ export class Engine {
     readonly MAX_INFLIGHT_HEIGHTMAP_READBACKS = 16;
     playerSpawned = false;
     perf: PerfCounters = emptyPerf();
+    // Chunk-gen throughput benchmark. cumGenChunks = chunks transitioned
+    // GENERATING→GENERATED since benchStartMs. ponytail: CPU accumulators,
+    // approximate (measures wall-clock backpressure from gen+mesh passes,
+    // not pure GPU shader ms). Upgrade path: GPUQuerySet timestamp-query.
+    cumGenChunks = 0;
+    cumMeshChunks = 0;
+    benchStartMs = 0;
 
     constructor(gpu: G.GpuResources, camera: C.Camera) {
         this.gpu = gpu;
         this.cm = new CM.ChunkManager();
         this.camera = camera;
         this.input = C.emptyInputState();
+        this.benchStartMs = performance.now();
+    }
+
+    // Reset bench counters. Wire to KeyB in main.ts.
+    resetBench(): void {
+        this.benchStartMs = performance.now();
+        this.cumGenChunks = 0;
+        this.cumMeshChunks = 0;
+    }
+
+    // Throughput since last reset: chunks/sec for gen and mesh passes.
+    benchReport(): { genPerSec: number; meshPerSec: number; elapsedMs: number; totalGen: number; totalMesh: number } {
+        const elapsedMs = performance.now() - this.benchStartMs;
+        if (elapsedMs <= 0) return { genPerSec: 0, meshPerSec: 0, elapsedMs: 0, totalGen: 0, totalMesh: 0 };
+        const secs = elapsedMs / 1000;
+        return {
+            genPerSec: Math.round(this.cumGenChunks / secs),
+            meshPerSec: Math.round(this.cumMeshChunks / secs),
+            elapsedMs,
+            totalGen: this.cumGenChunks,
+            totalMesh: this.cumMeshChunks,
+        };
     }
 
     scheduleReadback(handle: number): void {
@@ -234,6 +263,9 @@ export class Engine {
         p.genChunks = genJobs.handles.length;
         p.meshChunks = meshJobs.length;
         p.activeChunks = activeJobs.handles.length;
+        // bench: cumulative chunks dispatched since benchStartMs.
+        this.cumGenChunks += p.genChunks;
+        this.cumMeshChunks += p.meshChunks;
 
         if (!new URLSearchParams(location.search).has('quiet')
             && this.frameCounter < 10) {
@@ -264,7 +296,9 @@ export class Engine {
         p.uploadUs = (performance.now() - t) * 1000;
 
         G.zeroDrawCount(gpu);
-        for (const h of meshJobs) { G.zeroVertexCount(gpu, h); }
+        // bug_hunt_46: was one writeBuffer per mesh job (N × ~50μs CPU = 300ms
+        // at cube=6553). Batched into contiguous-run writes.
+        G.zeroVertexCountsBatch(gpu, meshJobs);
 
         t = performance.now();
         const bgGen = device.createBindGroup({
@@ -363,11 +397,14 @@ export class Engine {
         }
 
         {
+            // bug_hunt_45: dispatch ceil(N/64) wgs, not fixed 103. Each workgroup
+            // runs 64 invocations; cheaper than always dispatching MAX_ACTIVE/64.
+            const wgs = Math.max(1, Math.ceil(activeJobs.handles.length / 64));
             const pass = encoder.beginComputePass();
             pass.setPipeline(gpu.finalizePipeline);
             pass.setBindGroup(0, bgActive);
             pass.setBindGroup(1, gpu.bindGroup1);
-            pass.dispatchWorkgroups(Math.ceil(W.MAX_ACTIVE_CHUNKS / 64));
+            pass.dispatchWorkgroups(wgs);
             pass.end();
         }
 
@@ -520,6 +557,11 @@ export class Engine {
             if (n !== W.NEIGHBOR_NONE) this.cm.markDirty(n);
         }
     }
+
+    // bug_hunt_46: CPU frustum cull removed — caused flicker on camera rotate
+    // (chunks at boundary flip visible/culled per frame as sphere center crosses
+    // frustum plane). drawIndirect cost on empty cmd was acceptable pre-cull.
+    // Re-add only with proper 8-corner AABB test + hysteresis margin.
 
     prewarmVoxels(): void {
         if (this.pendingReadbacks.size >= this.MAX_INFLIGHT_READBACKS) return;

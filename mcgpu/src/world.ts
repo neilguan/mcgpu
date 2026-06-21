@@ -11,17 +11,18 @@
 export const CHUNK_DIM = 16;
 export const CHUNK_VOL = CHUNK_DIM * CHUNK_DIM * CHUNK_DIM;  // 4096
 
-// ponytail: WebGPU maxBufferSize cap on RTX 3060 DX12 = 1GiB (=1073741824).
-//   MAX_CHUNKS (voxel arena) = 8192 * 4096 * 1B = 32MB  (cheap)
-//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 2873 * 16384 verts * 20B = 941MB (≤ 1GiB)
-// MAX_ACTIVE_CHUNKS matches worst-case full-cube alloc count for r=6 dy=17
-// ((2*6+1)^2 * 17 = 2873) so job-list + drawBuf + vertex SSBO never overflow.
+// ponytail: WebGPU maxBufferSize cap on this adapter = 2GiB (=2147483648).
+//   MAX_CHUNKS (voxel arena + chunkTable + heightmaps) = 16384 * ~17KB ≈ 256MB+1MB+16MB (cheap)
+//   MAX_ACTIVE_CHUNKS (vertex SSBO) = 6553 * 16384 verts * 20B = 2,147,635,200 ≈ 2GiB (adapter cap)
+// MAX_ACTIVE_CHUNKS matches full-cube alloc count for r=9 ry=8 (19·19·17=6137)
+// so job-list + drawBuf + vertex SSBO never overflow.
 // bug_hunt_4: MAX_VERTS_PER_CHUNK=16384 (2730 faces — covers surface chunks).
-// bug_hunt_17: was r=8 dy=17 = 4913 chunks * 16384 * 20 = 1.6GiB → adapter
-// rejects requestDevice (cap 1GiB). Shrunk horizontal radius (8→6) to fit
-// under cap while keeping vpc=16384 (no overflow regression) + 17 vertical.
-export const MAX_CHUNKS = 8192;
-export const MAX_ACTIVE_CHUNKS = 2873;
+// bug_hunt_17: original r=8 dy=17 = 4913 * 16384 * 20 = 1.6GiB → adapter
+// rejected requestDevice (then-1GiB assumption). Fix: bump MAX_CHUNKS,
+// MAX_ACTIVE_CHUNKS to saturate adapter's actual 2GiB cap. Cube (6137) ≤
+// pool (6553) so no slot-pool/spill needed.
+export const MAX_CHUNKS = 16384;
+export const MAX_ACTIVE_CHUNKS = 6553;
 export const MAX_VERTS_PER_CHUNK = 16384;
 export const MAX_VERTS = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 
