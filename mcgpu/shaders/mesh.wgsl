@@ -159,8 +159,8 @@ fn main(
 
     let slot = ci.slot;
     let chunkCoord = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ);
-    let worldBase = chunkCoord * vec3<i32>(i32(CHUNK_DIM));
-    let worldScale: i32 = 1;  // ponytail: detailLevel not read on GPU, always 1
+    let worldScale: i32 = i32(1u << ci.detailLevel);  // Phase 3 LOD: detailLevel-driven
+    let worldBase = chunkCoord * vec3<i32>(i32(CHUNK_DIM) * worldScale);
     let cornerScale = worldScale;
 
     let axis = f / 2u;

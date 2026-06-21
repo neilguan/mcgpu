@@ -5,8 +5,71 @@ import * as W from './world';
 import * as C from './camera';
 import * as CM from './chunk_manager';
 import * as G from './gpu';
-export const RENDER_RADIUS = 11;       // bug_hunt_55: 12B verts → cap 10922, cube 8993 ≤ 10922.
-export const RENDER_RADIUS_Y = 8;      // unchanged (ry=8 cube = 17·23·23 = 8993).
+// Phase 3 LOD: worldScale per detailLevel (DH: detailLevel naming).
+// Each level N covers (1<<N)^3 world blocks per voxel. Level 0 = 1, level 1 = 2,
+// level 2 = 4, etc. Shader mirrors this in gen.wgsl/mesh.wgsl/vert.wgsl.
+export function worldScaleForDetailLevel(detailLevel: number): number {
+    return 1 << detailLevel;
+}
+
+// Phase 3: should a chunk at LOD-relative offset (dx,dy,dz) be evicted?
+// LOD0: evict if outside LOD0 cube (Chebyshev distance > cube radius).
+// LOD1: evict if outside LOD1 cube OR falls in donut hole (now overlaps LOD0).
+export function shouldEvictLOD(dl: number, dx: number, dy: number, dz: number): boolean {
+    if (dl === 0) {
+        return Math.abs(dx) > RENDER_RADIUS
+            || Math.abs(dy) > RENDER_RADIUS_Y
+            || Math.abs(dz) > RENDER_RADIUS;
+    }
+    if (dl === 1) {
+        if (Math.abs(dx) > RENDER_RADIUS_LOD1
+            || Math.abs(dy) > RENDER_RADIUS_Y_LOD1
+            || Math.abs(dz) > RENDER_RADIUS_LOD1) return true;
+        // bug_hunt_59: LOD1 chunks that moved into the donut hole (now overlap
+        // LOD0 cube after player crossed into a new LOD1 chunk) must also be
+        // evicted to prevent LOD0+LOD1 double-render on same world space.
+        return lod1InDonutHole(dx, dy, dz);
+    }
+    return true;
+}
+
+// Phase 3: donut hole — should LOD1 chunk at offset (dx,dy,dz) from LOD1 player
+// chunk be allocated, or does it overlap the LOD0 cube (skip)?
+// LOD0 cube covers ±(r * CHUNK_DIM) world blocks = ±128 for r=8.
+// LOD1 chunk size = 32 world blocks; 128/32 = 4 LOD1 chunks per side.
+// Y: LOD0 ry=3 covers ±48 world blocks; 48/32 = 1.5 → dy=1 still overlaps.
+// Allocate only if any axis is OUTSIDE the LOD0 AABB overlap zone.
+export function lod1InDonutHole(dx: number, dy: number, dz: number): boolean {
+    // bug_hunt_63: off-by-one. LOD0 chunk coord ±r covers world ±((r+1)*16)
+    // centers (chunk cx=+8 spans world 128..144). LOD1 chunk dx covers
+    // dx*32..(dx+1)*32. We want to skip only LOD1 chunks FULLY inside LOD0
+    // extent; chunks with partial overlap (filling 144..160 gap) must allocate.
+    // Formula: skip dx if (dx+1)*32 ≤ (r+1)*16  →  dx ≤ ((r+1)*16 - 32) / 32
+    // For r=8: (9*16 - 32)/32 = 112/32 = 3.5 → floor=3. Skip |dx| ≤ 3.
+    //
+    // Was: floor(r*16/32) = floor(128/32) = 4 → skipped dx=4 which fills the
+    // 144..160 (16-block) empty ring.
+    const LOD1_INNER_XZ = Math.floor(((RENDER_RADIUS + 1) * 16 - 32) / 32);
+    const LOD1_INNER_Y  = Math.floor(((RENDER_RADIUS_Y + 1) * 16 - 32) / 32);
+    return Math.abs(dx) <= LOD1_INNER_XZ
+        && Math.abs(dz) <= LOD1_INNER_XZ
+        && Math.abs(dy) <= LOD1_INNER_Y;
+}
+
+// Phase 3 LOD: LOD0 near-player + LOD1 outer ring (2:1 scale, detailLevel=1).
+// LOD0 r=8 ry=3 = 17·7·17 = 2023 chunks (±128 blocks horiz).
+// LOD1 r=15 ry=4 = 31·9·31 = 8649 chunks, each covers 32³ world (±480 blocks
+// horiz ≈ 2.7x old r=11 = 176 blocks). Total 10672 ≤ MAX_ACTIVE_CHUNKS=10922.
+export const RENDER_RADIUS = 8;
+export const RENDER_RADIUS_Y = 3;
+export const RENDER_RADIUS_LOD1 = 15;
+export const RENDER_RADIUS_Y_LOD1 = 4;
+export const LOD1_WORLD_SCALE = 2;  // 1 << detailLevel=1
+// bug_hunt_62: LOD0 gen priority. While LOD0 has GENERATING backlog, LOD1 gen
+// is fully blocked; once clear, LOD1 gets up to MAX_LOD1_PER_FRAME chunks/frame.
+// Tunable — LOD1 covers 8x world volume per chunk, so 256/frame is plenty.
+export const MAX_LOD1_GEN_PER_FRAME = 256;
+export const MAX_LOD1_MESH_PER_FRAME = 256;
 export const TECTONIC_BASE_SURFACE_WORLD = 0;
 export const TECTONIC_SURFACE_HEADROOM = 100;
 export const GEN_FLAGS_DEFAULT =
@@ -27,6 +90,15 @@ export interface PerfCounters {
     activeChunks: number;
     drawCalls: number;
     drawVerts: number;
+    // bug_hunt_62: per-LOD dispatched counts + caps. Diagnose LOD1 starving LOD0.
+    genLOD0: number;
+    genLOD1: number;
+    genLOD1Cap: number;
+    meshLOD0: number;
+    meshLOD1: number;
+    meshLOD1Cap: number;
+    lod0GenPending: number;
+    lod0MeshPending: number;
 }
 
 function emptyPerf(): PerfCounters {
@@ -35,6 +107,9 @@ function emptyPerf(): PerfCounters {
         bindGroupUs: 0, uboUs: 0, encodeUs: 0, submitUs: 0,
         genChunks: 0, meshChunks: 0, activeChunks: 0,
         drawCalls: 0, drawVerts: 0,
+        genLOD0: 0, genLOD1: 0, genLOD1Cap: 0,
+        meshLOD0: 0, meshLOD1: 0, meshLOD1Cap: 0,
+        lod0GenPending: 0, lod0MeshPending: 0,
     };
 }
 
@@ -174,6 +249,49 @@ export class Engine {
         return n;
     }
 
+    // bug_hunt_62: count chunks in GENERATING state per detailLevel (LOD0 backlog check).
+    countPendingByLOD(detailLevel: number): number {
+        let n = 0;
+        for (const [, h] of this.cm.coordToHandle) {
+            const b = h * W.CHUNK_INFO_U32;
+            if (this.cm.chunks[b + W.CI_OFFSET.state] === W.CS_GENERATING
+                && this.cm.chunks[b + W.CI_OFFSET.detailLevel] === detailLevel) n++;
+        }
+        return n;
+    }
+
+    // bug_hunt_62: count chunks in GENERATED/DIRTY state per detailLevel (mesh backlog check).
+    countMeshingByLOD(detailLevel: number): number {
+        let n = 0;
+        for (const [, h] of this.cm.coordToHandle) {
+            const b = h * W.CHUNK_INFO_U32;
+            const s = this.cm.chunks[b + W.CI_OFFSET.state];
+            if ((s === W.CS_GENERATED || s === W.CS_DIRTY)
+                && this.cm.chunks[b + W.CI_OFFSET.detailLevel] === detailLevel) n++;
+        }
+        return n;
+    }
+
+    // bug_hunt_61: per-LOD chunk counts by state for F3 debug overlay.
+    // Returns { dl0Gen, dl0Gened, dl0Meshed, dl0Dirty, dl1Gen, ... }
+    countByLOD(): { dl0Pending: number; dl0Active: number; dl1Pending: number; dl1Active: number } {
+        let dl0P = 0, dl0A = 0, dl1P = 0, dl1A = 0;
+        for (const [, h] of this.cm.coordToHandle) {
+            const s = this.cm.chunks[h * W.CHUNK_INFO_U32 + W.CI_OFFSET.state];
+            const dl = this.cm.getDetailLevel(h);
+            const pending = (s === W.CS_GENERATING || s === W.CS_GENERATED);
+            const active = (s === W.CS_MESHED || s === W.CS_DIRTY || s === W.CS_MESHING);
+            if (dl === 0) {
+                if (pending) dl0P++;
+                if (active)  dl0A++;
+            } else if (dl === 1) {
+                if (pending) dl1P++;
+                if (active)  dl1A++;
+            }
+        }
+        return { dl0Pending: dl0P, dl0Active: dl0A, dl1Pending: dl1P, dl1Active: dl1A };
+    }
+
     // Allocate chunks within RENDER_RADIUS of the player's current chunk.
     // Evicts any chunk outside the render cube. Runs once per chunk crossing.
     maybeAllocateNearbyChunks(): void {
@@ -189,25 +307,44 @@ export class Engine {
 
         const r = RENDER_RADIUS;
         const rY = RENDER_RADIUS_Y;
+        const lodScale = LOD1_WORLD_SCALE;
+        // LOD1 player chunk coord (each LOD1 chunk = 32 blocks along axis).
+        const lpcx = Math.floor(this.camera.pos[0] / (W.CHUNK_DIM * lodScale));
+        const lpcy = Math.floor(this.camera.pos[1] / (W.CHUNK_DIM * lodScale));
+        const lpcz = Math.floor(this.camera.pos[2] / (W.CHUNK_DIM * lodScale));
+        const r1 = RENDER_RADIUS_LOD1;
+        const rY1 = RENDER_RADIUS_Y_LOD1;
         const anchorY = this.playerSpawned ? pcy : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
+        const anchorY1 = this.playerSpawned
+            ? lpcy
+            : Math.floor(TECTONIC_BASE_SURFACE_WORLD / (W.CHUNK_DIM * lodScale));
         const quiet = new URLSearchParams(location.search).has('quiet');
 
-        // Evict: free every allocated chunk outside the render cube.
+        // Evict: free every allocated chunk outside its LOD's cube.
+        // bug_hunt_59: also evict LOD1 chunks now in donut hole (moved into
+        // overlap with LOD0 after player crossed).
         let freed = 0;
-        const toFree: Array<{x: number; y: number; z: number}> = [];
+        const toFree: Array<{x: number; y: number; z: number; dl: number}> = [];
         for (const [key] of this.cm.coordToHandle) {
-            const parts = key.split(',');
+            // bug_hunt_57: key = `${dl}:${cx},${cy},${cz}`.
+            const dlColon = key.indexOf(':');
+            const dl = parseInt(key.slice(0, dlColon), 10);
+            const rest = key.slice(dlColon + 1);
+            const parts = rest.split(',');
             const cx = parseInt(parts[0], 10);
             const cy = parseInt(parts[1], 10);
             const cz = parseInt(parts[2], 10);
-            if (Math.abs(cx - pcx) > r
-                || Math.abs(cz - pcz) > r
-                || Math.abs(cy - anchorY) > rY) {
-                toFree.push({x: cx, y: cy, z: cz});
+            // bug_hunt_57: offset is relative to the chunk's LOD player center.
+            // LOD0 cube centered on pcx/pcz/pcy. LOD1 cube centered on lpcx/lpcz/anchorY1.
+            const ecx = dl === 0 ? (cx - pcx) : (cx - lpcx);
+            const ecy = dl === 0 ? (cy - anchorY) : (cy - anchorY1);
+            const ecz = dl === 0 ? (cz - pcz) : (cz - lpcz);
+            if (shouldEvictLOD(dl, ecx, ecy, ecz)) {
+                toFree.push({x: cx, y: cy, z: cz, dl});
             }
         }
         for (const c of toFree) {
-            if (this.cm.free(c)) freed++;
+            if (this.cm.free({x: c.x, y: c.y, z: c.z}, c.dl)) freed++;
         }
 
         // Drop stale mirrors for freed chunks.
@@ -217,7 +354,7 @@ export class Engine {
         for (const h of [...this.cpuHeightmaps.keys()])  if (!live.has(h)) this.cpuHeightmaps.delete(h);
         for (const h of [...this.dirtyVoxels.keys()])    if (!live.has(h)) this.dirtyVoxels.delete(h);
 
-        // Allocate new chunks within render cube.
+        // Allocate new chunks within LOD0 cube.
         let alloced = 0;
         for (let dz = -r; dz <= r; dz++) {
             for (let dx = -r; dx <= r; dx++) {
@@ -225,6 +362,20 @@ export class Engine {
                     const h = this.cm.allocate(
                         { x: pcx + dx, y: anchorY + dy, z: pcz + dz },
                         0, W.BIOME_PLAINS
+                    );
+                    if (h !== null) alloced++;
+                }
+            }
+        }
+        // Phase 3 LOD1 outer ring at detailLevel=1, LOD1 chunk coords centered on lpcx/lpcz.
+        // bug_hunt_58: donut hole — skip LOD1 chunks overlapping LOD0 cube.
+        for (let dz = -r1; dz <= r1; dz++) {
+            for (let dx = -r1; dx <= r1; dx++) {
+                for (let dy = -rY1; dy <= rY1; dy++) {
+                    if (lod1InDonutHole(dx, dy, dz)) continue;
+                    const h = this.cm.allocate(
+                        { x: lpcx + dx, y: anchorY1 + dy, z: lpcz + dz },
+                        1, W.BIOME_PLAINS
                     );
                     if (h !== null) alloced++;
                 }
@@ -254,15 +405,43 @@ export class Engine {
         this.prewarmHeightmaps();
 
         t = performance.now();
-        const genJobs = cm.buildJobList(W.CS_GENERATING);
-        const meshJobs = cm.buildJobList(W.CS_GENERATED)
-                          .handles.concat(cm.buildJobList(W.CS_DIRTY).handles);
-        const activeJobs = cm.buildActiveList();
+        // bug_hunt_62: LOD0 gen priority. While LOD0 has GENERATING backlog,
+        // block LOD1 gen. LOD1 chunks cover 8x world vol each; skipping a frame
+        // costs distant terrain but LOD0 visible to player always finishes first.
+        const lod0GenPending = this.countPendingByLOD(0);
+        const lod1GenCap = lod0GenPending > 0 ? 0 : MAX_LOD1_GEN_PER_FRAME;
+        const lod0MeshPending = this.countMeshingByLOD(0);
+        const lod1MeshCap = lod0MeshPending > 0 ? 0 : MAX_LOD1_MESH_PER_FRAME;
+
+        const lod0GenJobs = cm.buildJobListCapped(W.CS_GENERATING, 0, 1 << 30);
+        const lod1GenJobs = cm.buildJobListCapped(W.CS_GENERATING, 1, lod1GenCap);
+        const genJobs = lod0GenJobs.handles.concat(lod1GenJobs.handles);
+        const genSsbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
+        genSsbo.set(genJobs);
+
+        const lod0MeshJobs = cm
+            .buildJobListCapped(W.CS_GENERATED, 0, 1 << 30).handles
+            .concat(cm.buildJobListCapped(W.CS_DIRTY, 0, 1 << 30).handles);
+        const lod1MeshJobs = cm
+            .buildJobListCapped(W.CS_GENERATED, 1, lod1MeshCap).handles
+            .concat(cm.buildJobListCapped(W.CS_DIRTY, 1, lod1MeshCap).handles);
+        const meshJobs = lod0MeshJobs.concat(lod1MeshJobs);
+        const meshSsbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
+        meshSsbo.set(meshJobs);
+
+        const activeJobs = cm.buildActiveListSorted([camera.pos[0], camera.pos[1], camera.pos[2]]);
         p.jobListUs = (performance.now() - t) * 1000;
-        p.genChunks = genJobs.handles.length;
+        p.genChunks = genJobs.length;
         p.meshChunks = meshJobs.length;
         p.activeChunks = activeJobs.handles.length;
-        // bench: cumulative chunks dispatched since benchStartMs.
+        p.genLOD0 = lod0GenJobs.handles.length;
+        p.genLOD1 = lod1GenJobs.handles.length;
+        p.genLOD1Cap = lod1GenCap;
+        p.meshLOD0 = lod0MeshJobs.length;
+        p.meshLOD1 = lod1MeshJobs.length;
+        p.meshLOD1Cap = lod1MeshCap;
+        p.lod0GenPending = lod0GenPending;
+        p.lod0MeshPending = lod0MeshPending;
         this.cumGenChunks += p.genChunks;
         this.cumMeshChunks += p.meshChunks;
 
@@ -275,14 +454,15 @@ export class Engine {
             }
             console.log(
                 `[f${this.frameCounter}] alloc=${cm.coordToHandle.size} ` +
-                `gen=${genJobs.handles.length} mesh=${meshJobs.length} ` +
+                `gen l0=${lod0GenJobs.handles.length} l1=${lod1GenJobs.handles.length}/${lod1GenCap} (l0p=${lod0GenPending}) ` +
+                `mesh l0=${lod0MeshJobs.length} l1=${lod1MeshJobs.length}/${lod1MeshCap} (l0p=${lod0MeshPending}) ` +
                 `active=${activeJobs.handles.length} ` +
                 `states[GEN,GENED,MESHED,DIRTY]=${counts[1]},${counts[2]},${counts[4]},${counts[5]}`);
         }
 
         t = performance.now();
-        device.queue.writeBuffer(gpu.jobListGen, 0, genJobs.ssbo as unknown as BufferSource);
-        device.queue.writeBuffer(gpu.jobListMesh, 0, new Uint32Array(meshJobs) as unknown as BufferSource);
+        device.queue.writeBuffer(gpu.jobListGen, 0, genSsbo as unknown as BufferSource);
+        device.queue.writeBuffer(gpu.jobListMesh, 0, meshSsbo as unknown as BufferSource);
         device.queue.writeBuffer(gpu.jobListActive, 0, activeJobs.ssbo as unknown as BufferSource);
 
         if (this.dirtyVoxels.size > 0) {
@@ -374,14 +554,14 @@ export class Engine {
         t = performance.now();
         const encoder = device.createCommandEncoder();
 
-        if (genJobs.handles.length > 0) {
+        if (genJobs.length > 0) {
             const pass = encoder.beginComputePass();
             pass.setPipeline(gpu.genPipeline);
             pass.setBindGroup(0, bgGen);
             pass.setBindGroup(1, gpu.bindGroup1);
-            pass.dispatchWorkgroups(genJobs.handles.length);
+            pass.dispatchWorkgroups(genJobs.length);
             pass.end();
-            for (const h of genJobs.handles) cm.setState(h, W.CS_GENERATED);
+            for (const h of genJobs) cm.setState(h, W.CS_GENERATED);
         }
 
         const meshSet = new Set<number>(meshJobs);

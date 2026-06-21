@@ -14,8 +14,10 @@ fn main(
     let chunkIdx = ii;
 
     // bug_hunt_55: unpack u8 chunk-local pos, add worldBase = chunkCoord * CHUNK_DIM.
+    // Phase 3 LOD: worldBase scales with detailLevel (1<<N blocks per voxel).
     let ci = chunkTableRO.chunks[chunkIdx];
-    let worldBase = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ) * i32(CHUNK_DIM);
+    let worldScale = i32(CHUNK_DIM) * i32(1u << ci.detailLevel);
+    let worldBase = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ) * vec3<i32>(worldScale);
     let localPos = vec3<i32>(
         i32(vert.packed_pos & 0xFFu),
         i32((vert.packed_pos >> 8u) & 0xFFu),

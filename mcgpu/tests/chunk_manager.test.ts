@@ -148,6 +148,50 @@ describe('ChunkManager', () => {
         expect(meshed.handles).toContain(c);
     });
 
+    // bug_hunt_62: LOD0+LOD1 gen in single pass = LOD1 steals GPU time. Cap LOD1
+    // per frame so LOD0 backlog clears first. Same for mesh pass.
+    describe('buildJobListCapped (LOD priority)', () => {
+        it('filters by detailLevel', () => {
+            const lod0a = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
+            const lod0b = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;
+            const lod1a = cm.allocate({ x: 2, y: 0, z: 0 }, 1)!;
+            const lod1b = cm.allocate({ x: 3, y: 0, z: 0 }, 1)!;
+            // All in GENERATING state (default from allocate).
+            const lod0Jobs = cm.buildJobListCapped(W.CS_GENERATING, 0, 100);
+            const lod1Jobs = cm.buildJobListCapped(W.CS_GENERATING, 1, 100);
+            expect(lod0Jobs.handles.length).toBe(2);
+            expect(lod0Jobs.handles).toContain(lod0a);
+            expect(lod0Jobs.handles).toContain(lod0b);
+            expect(lod1Jobs.handles.length).toBe(2);
+            expect(lod1Jobs.handles).toContain(lod1a);
+            expect(lod1Jobs.handles).toContain(lod1b);
+        });
+
+        it('caps handles returned but SSBO still full-length with sentinel', () => {
+            for (let i = 0; i < 10; i++) {
+                cm.allocate({ x: 100 + i, y: 0, z: 0 }, 1);
+            }
+            const capped = cm.buildJobListCapped(W.CS_GENERATING, 1, 3);
+            expect(capped.handles.length).toBe(3);
+            // SSBO still MAX_ACTIVE_CHUNKS to avoid stale-tail bug (bug_hunt_43).
+            expect(capped.ssbo.length).toBe(W.MAX_ACTIVE_CHUNKS);
+            expect(capped.ssbo[3]).toBe(0xFFFFFFFF);
+        });
+
+        it('returns empty when no chunks match dl+state', () => {
+            cm.allocate({ x: 0, y: 0, z: 0 }, 0);
+            const empty = cm.buildJobListCapped(W.CS_GENERATING, 1, 100);
+            expect(empty.handles.length).toBe(0);
+            expect(empty.ssbo[0]).toBe(0xFFFFFFFF);
+        });
+
+        it('cap=0 returns empty list (used to skip LOD1 when LOD0 backlog)', () => {
+            cm.allocate({ x: 0, y: 0, z: 0 }, 1);
+            const empty = cm.buildJobListCapped(W.CS_GENERATING, 1, 0);
+            expect(empty.handles.length).toBe(0);
+        });
+    });
+
     it('buildActiveList returns MESHED + DIRTY + MESHING', () => {
         const a = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
         const b = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;
@@ -195,5 +239,190 @@ describe('ChunkManager', () => {
         cm.free({ x: 0, y: 0, z: 0 });
         const retry = cm.allocate({ x: W.MAX_CHUNKS, y: 0, z: 0 }, 0);
         expect(retry).not.toBeNull();
+    });
+
+    // Phase 3 LOD: bug — coordToHandle key omitted detailLevel. LOD0 chunk
+    // at coord (5,0,0) and LOD1 chunk at coord (5,0,0) share different world
+    // space (LOD0 covers 16 blocks, LOD1 covers 32) but collide on the same
+    // key "5,0,0". The second allocate returns the first's handle, silently
+    // skipping LOD1 allocation for that coord.
+    // Symptom: 2023 LOD0 + 2023 colliding LOD1 chunks (out of 8649 expected)
+    // = 6626 unique LOD1 chunks. Empty ring between LOD0 outer edge and
+    // where LOD1 chunks at coord |dx|>8 actually allocate.
+    describe('Phase 3 LOD: detailLevel in coordToHandle key (bug_hunt_57)', () => {
+        it('LOD0 and LOD1 chunks at same coord get distinct handles', () => {
+            const h0 = cm.allocate({ x: 5, y: 0, z: 0 }, 0)!;
+            const h1 = cm.allocate({ x: 5, y: 0, z: 0 }, 1);
+            expect(h1).not.toBeNull();
+            expect(h1).not.toBe(h0);
+            expect(cm.getDetailLevel(h0)).toBe(0);
+            expect(cm.getDetailLevel(h1!)).toBe(1);
+        });
+
+        it('find({coord}, dl=0) and find({coord}, dl=1) return distinct handles', () => {
+            const h0 = cm.allocate({ x: 5, y: 0, z: 0 }, 0)!;
+            const h1 = cm.allocate({ x: 5, y: 0, z: 0 }, 1)!;
+            expect(cm.find({ x: 5, y: 0, z: 0 }, 0)).toBe(h0);
+            expect(cm.find({ x: 5, y: 0, z: 0 }, 1)).toBe(h1);
+            expect(cm.find({ x: 5, y: 0, z: 0 }, 2)).toBeNull();
+        });
+
+        it('free LOD0 chunk leaves LOD1 chunk at same coord intact', () => {
+            cm.allocate({ x: 5, y: 0, z: 0 }, 0);
+            const h1 = cm.allocate({ x: 5, y: 0, z: 0 }, 1)!;
+            expect(cm.free({ x: 5, y: 0, z: 0 }, 0)).toBe(true);
+            expect(cm.find({ x: 5, y: 0, z: 0 }, 1)).toBe(h1);
+            expect(cm.find({ x: 5, y: 0, z: 0 }, 0)).toBeNull();
+        });
+
+        it('neighbors link only same-detailLevel chunks (no cross-LOD linking)', () => {
+            // LOD1 chunk at (5,0,0) and LOD0 chunk at (6,0,0) — same X-adjacent
+            // coord but different detailLevel. LOD1's +X neighbor should stay
+            // NEIGHBOR_NONE (LOD0 graph is separate from LOD1 graph).
+            cm.allocate({ x: 6, y: 0, z: 0 }, 0);
+            const l1 = cm.allocate({ x: 5, y: 0, z: 0 }, 1)!;
+            const l1Base = l1 * W.CHUNK_INFO_U32;
+            expect(cm.chunks[l1Base + W.CI_OFFSET.neighbors_posX]).toBe(W.NEIGHBOR_NONE);
+            // Same-LOD neighbor should link:
+            const l1b = cm.allocate({ x: 6, y: 0, z: 0 }, 1)!;
+            expect(cm.chunks[l1Base + W.CI_OFFSET.neighbors_posX]).toBe(l1b);
+        });
+    });
+
+    // Front-to-back render order: closest chunks drawn first (better early-z,
+    // fills LOD0/LOD1 gap visibly before distant terrain). LOD0 wins ties
+    // so its triangles land before LOD1 at the same distance — closes the
+    // visible seam between LOD0 outer edge and LOD1 inner ring.
+    describe('buildActiveListSorted (front-to-back render order)', () => {
+        const setMeshed = (h: number) => cm.setState(h, W.CS_MESHED);
+
+        it('returns handles in non-decreasing squared distance from camera', () => {
+            // Camera at world origin. LOD0 chunk (1,0,0) center=(24,8,8)
+            // → dist² = 24²+8²+8² = 704. LOD0 (-1,0,0) center=(-8,8,8) → 64+64+64=192.
+            // LOD0 (0,1,0) center=(8,24,8) → 64+576+64=704 (tie with (1,0,0)?...
+            // actually 24²+8²+8²=576+64+64=704, 8²+24²+8² same 704 → tie, stable).
+            const far  = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!; setMeshed(far);
+            const near = cm.allocate({ x: -1, y: 0, z: 0 }, 0)!; setMeshed(near);
+            const mid  = cm.allocate({ x: 0, y: 0, z: 1 }, 0)!; setMeshed(mid);
+            // centers: far=(24,8,8)=704, near=(-8,8,8)=192, mid=(8,8,24)=704
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            const d2 = (h: number) => {
+                const [cx, cy, cz] = cm.getCoord(h);
+                const wcx = cx * W.CHUNK_DIM + W.CHUNK_DIM / 2;
+                const wcy = cy * W.CHUNK_DIM + W.CHUNK_DIM / 2;
+                const wcz = cz * W.CHUNK_DIM + W.CHUNK_DIM / 2;
+                return wcx*wcx + wcy*wcy + wcz*wcz;
+            };
+            for (let i = 1; i < sorted.handles.length; i++) {
+                expect(d2(sorted.handles[i])).toBeGreaterThanOrEqual(d2(sorted.handles[i - 1]));
+            }
+        });
+
+        it('LOD0 chunk renders before LOD1 chunk at equal distance', () => {
+            // LOD0 chunk (0,0,0) center=(8,8,8) dist²=192.
+            // LOD1 chunk (0,0,0) center=(16,16,16) dist²=768.
+            // To make a *tie*: place camera at midpoint between two equal-dist centers.
+            // Simpler: LOD0 (1,0,0) center=(24,8,8); LOD1 chunk that has same center?
+            // LOD1 chunk center = (cx*32+16, cy*32+16, cz*32+16). For center=(24,8,8):
+            // cx*32+16=24 → cx=0.25, not integer. So construct explicit tie:
+            // Camera at (8,8,8). LOD0 (-1,0,0) center=(-8,8,8) dist²=192.
+            // LOD1 (-1,0,0) center=(-16,16,16) dist²=576+64+64=704 ≠ tie.
+            // Use camera between them. Put LOD0 (1,0,0)=24,8,8 (dist²=704 from origin).
+            // Place LOD1 chunk whose center is also at distance² 704 from origin:
+            // LOD1 (0,0,0)=(16,16,16)=768. Not 704. Try LOD1 (1,0,0)=(48,16,16)=2864.
+            // Easier: pick a camera where two specific chunks actually tie.
+            // LOD0 (0,0,0) center (8,8,8). LOD1 (-1,0,0) center (-16,16,16).
+            // Place camera at midpoint = (-4, 12, 12). Then dist² to each:
+            //  LOD0 center (8,8,8): dx=12 dy=-4 dz=-4 → 144+16+16=176
+            //  LOD1 center (-16,16,16): dx=-12 dy=4 dz=4 → 144+16+16=176. Tie!
+            const lod0 = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;  setMeshed(lod0);
+            const lod1 = cm.allocate({ x: -1, y: 0, z: 0 }, 1)!; setMeshed(lod1);
+            const sorted = cm.buildActiveListSorted([-4, 12, 12]);
+            expect(sorted.handles[0]).toBe(lod0);
+            expect(sorted.handles[1]).toBe(lod1);
+        });
+
+        it('SSBO order matches handles array (no stale-tail)', () => {
+            cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
+            cm.allocate({ x: 5, y: 0, z: 0 }, 0)!;
+            cm.allocate({ x: -2, y: 1, z: 0 }, 0)!;
+            for (let i = 0; i < 3; i++) cm.setState(i, W.CS_MESHED);
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            expect(sorted.ssbo.length).toBe(W.MAX_ACTIVE_CHUNKS);
+            expect(sorted.ssbo[sorted.handles.length]).toBe(0xFFFFFFFF);
+            for (let i = 0; i < sorted.handles.length; i++) {
+                expect(sorted.ssbo[i]).toBe(sorted.handles[i]);
+            }
+        });
+
+        it('empty active list returns empty + sentinel-filled ssbo', () => {
+            // All chunks in GENERATING (not MESHED) → active list empty.
+            cm.allocate({ x: 0, y: 0, z: 0 }, 0);
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            expect(sorted.handles.length).toBe(0);
+            expect(sorted.ssbo[0]).toBe(0xFFFFFFFF);
+        });
+    });
+
+    // Per-chunk single-LOD render rule: a LOD1 chunk overlaps 8 LOD0 chunks
+    // (2 per axis at world AABB [cx*32,(cx+1)*32)). Once any of those 8 LOD0
+    // chunks is MESHED and renders, skip the LOD1 chunk so each world voxel
+    // is drawn by exactly one LOD. Prevents the "stuck rendering both" flicker
+    // during the LOD0 remesh window after a player descends from LOD1 into
+    // LOD0 altitude within a single LOD0 chunk crossing.
+    describe('buildActiveListSorted: LOD1 skipped when LOD0 covers same space', () => {
+        const setMeshed = (h: number) => cm.setState(h, W.CS_MESHED);
+
+        it('LOD1 chunk skipped when ANY of its 8 overlapping LOD0 chunks is MESHED', () => {
+            // LOD1 chunk (0,0,0) covers world [0,32)^3. Overlaps LOD0
+            // (0,0,0),(1,0,0),(0,0,1)...(1,1,1). Mark just (1,0,0) MESHED.
+            const lod1 = cm.allocate({ x: 0, y: 0, z: 0 }, 1)!; setMeshed(lod1);
+            const lod0 = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!; setMeshed(lod0);
+            // Other 7 LOD0 still GENERATING/EMPTY. With any overlap MESHED,
+            // LOD1 (0,0,0) must be excluded.
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            expect(sorted.handles).toContain(lod0);
+            expect(sorted.handles).not.toContain(lod1);
+        });
+
+        it('LOD1 chunk included when none of its 8 overlapping LOD0 chunks is MESHED', () => {
+            const lod1 = cm.allocate({ x: 0, y: 0, z: 0 }, 1)!; setMeshed(lod1);
+            // Allocate overlapping LOD0 chunks but leave them in GENERATING.
+            cm.allocate({ x: 0, y: 0, z: 0 }, 0);
+            cm.allocate({ x: 1, y: 0, z: 0 }, 0);
+            cm.allocate({ x: 0, y: 1, z: 0 }, 0);
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            expect(sorted.handles).toContain(lod1);
+        });
+
+        it('LOD1 chunk in -X,-Y,-Z space skipped when corner LOD0 (-2,-2,-2) MESHED', () => {
+            // LOD1 chunk (-1,-1,-1) covers world [-32,0)^3. Overlaps LOD0
+            // (-2,-2,-2),(-1,-2,-2),...(-1,-1,-1). Mark (-2,-2,-2) MESHED.
+            const lod1 = cm.allocate({ x: -1, y: -1, z: -1 }, 1)!; setMeshed(lod1);
+            const lod0 = cm.allocate({ x: -2, y: -2, z: -2 }, 0)!; setMeshed(lod0);
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            expect(sorted.handles).toContain(lod0);
+            expect(sorted.handles).not.toContain(lod1);
+        });
+
+        it('LOD1 chunk not overlapping any LOD0 chunk is unaffected (no false skip)', () => {
+            // LOD1 (5,5,5) covers [160,192)^3. Overlaps LOD0 (10,10,10)..(11,11,11).
+            // Allocate no LOD0 in that range. LOD1 must render.
+            const lod1 = cm.allocate({ x: 5, y: 5, z: 5 }, 1)!; setMeshed(lod1);
+            // Add unrelated MESHED LOD0 (1,1,1) far away — must not affect LOD1 (5,5,5).
+            const lod0far = cm.allocate({ x: 1, y: 1, z: 1 }, 0)!; setMeshed(lod0far);
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            expect(sorted.handles).toContain(lod1);
+            expect(sorted.handles).toContain(lod0far);
+        });
+
+        it('LOD0 chunked-only set never skips when no LOD1 chunks exist', () => {
+            const a = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!; setMeshed(a);
+            const b = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!; setMeshed(b);
+            const sorted = cm.buildActiveListSorted([0, 0, 0]);
+            expect(sorted.handles.length).toBe(2);
+            expect(sorted.handles).toContain(a);
+            expect(sorted.handles).toContain(b);
+        });
     });
 });

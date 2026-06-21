@@ -236,6 +236,16 @@ export function unpackFace(packed: number): number { return (packed >> 16) & 0x7
 export function unpackAo(packed: number): number { return (packed >> 19) & 0xF; }
 export function unpackBlockId(packed: number): number { return (packed >> 24) & 0xFF; }
 
+// Phase 3 LOD: worldScale per detailLevel (DH: detailLevel naming).
+// Each level N covers (1<<N)^3 world blocks per voxel. Level 0 = 1, level 1 = 2,
+// level 2 = 4, etc. Shader mirrors this in gen.wgsl/mesh.wgsl/vert.wgsl.
+export function worldScale(detailLevel: number): number {
+    return 1 << detailLevel;
+}
+
+// LOD1 chunk size in world blocks along each axis.
+export const LOD1_CHUNK_DIM_WORLD = CHUNK_DIM * worldScale(1);  // 32
+
 // Floor-divide a world coord by CHUNK_DIM to get chunk coord.
 // JS `%` is truncated toward zero (like C); chunk coords need floor semantics
 // (bug-hunt fix3 was about this in old impl's raycast.comp).

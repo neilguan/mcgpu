@@ -62,10 +62,19 @@ export class ChunkManager {
         return col;
     }
 
+    // bug_hunt_57: key must include detailLevel so LOD0 chunk at coord (5,0,0)
+    // and LOD1 chunk at same coord (covering different world space: 16 vs 32
+    // blocks per axis) coexist in the map. Without this, LOD1 allocate silently
+    // returned the LOD0 handle for colliding coords, skipping LOD1 allocation
+    // in a 17×7×17 ring around the player (empty gap between LOD0 and LOD1).
+    private coordKey(c: ChunkCoord, detailLevel: number): string {
+        return `${detailLevel}:${c.x},${c.y},${c.z}`;
+    }
+
     // Allocate a chunk at world chunk coord (cx, cy, cz) with the given detailLevel.
     // Returns the handle, or null if arena full.
     allocate(c: ChunkCoord, detailLevel: number, biomeId: number = 0): number | null {
-        const key = `${c.x},${c.y},${c.z}`;
+        const key = this.coordKey(c, detailLevel);
         const existing = this.coordToHandle.get(key);
         if (existing !== undefined) return existing;
 
@@ -97,19 +106,21 @@ export class ChunkManager {
         Col.columnAddCube(col, c.y, handle);
 
         // Link to existing neighbors (and back-link them to us).
-        this.linkNeighbors(c, handle);
+        this.linkNeighbors(c, handle, detailLevel);
 
         return handle;
     }
 
-    // Find the chunk handle for a world chunk coord. Returns null if not allocated.
-    find(c: ChunkCoord): number | null {
-        const h = this.coordToHandle.get(`${c.x},${c.y},${c.z}`);
+    // Find the chunk handle for a world chunk coord + detailLevel. Returns null if not allocated.
+    find(c: ChunkCoord, detailLevel: number = 0): number | null {
+        const h = this.coordToHandle.get(this.coordKey(c, detailLevel));
         return h === undefined ? null : h;
     }
 
     // Two-way neighbor linking. Called after allocate.
-    private linkNeighbors(c: ChunkCoord, handle: number): void {
+    // bug_hunt_57: neighbors only link within the same detailLevel (separate
+    // graphs per LOD; cross-LOD seams handled by the frag AO neighbor walk).
+    private linkNeighbors(c: ChunkCoord, handle: number, detailLevel: number): void {
         const base = handle * W.CHUNK_INFO_U32;
         // [our_offset_to_set_on_us, their_offset_to_set_on_neighbor, neighbor_coord]
         // Direction axis (X=0,Y=1,Z=2) + sign (-1 or +1).
@@ -128,7 +139,7 @@ export class ChunkManager {
             else if (s.axis === 1) nCoord.y = c.y + s.sign;
             else nCoord.z = c.z + s.sign;
 
-            const nh = this.coordToHandle.get(`${nCoord.x},${nCoord.y},${nCoord.z}`);
+            const nh = this.coordToHandle.get(this.coordKey(nCoord, detailLevel));
             if (nh !== undefined) {
                 this.chunks[base + s.ourOff] = nh;
                 this.chunks[nh * W.CHUNK_INFO_U32 + s.theirOff] = handle;
@@ -137,8 +148,9 @@ export class ChunkManager {
     }
 
     // Free a chunk: remove from coord map, unlink from neighbors, return handle to pool.
-    free(c: ChunkCoord): boolean {
-        const handle = this.coordToHandle.get(`${c.x},${c.y},${c.z}`);
+    // bug_hunt_57: detailLevel in key — LOD0 and LOD1 at same coord free independently.
+    free(c: ChunkCoord, detailLevel: number = 0): boolean {
+        const handle = this.coordToHandle.get(this.coordKey(c, detailLevel));
         if (handle === undefined) return false;
 
         const base = handle * W.CHUNK_INFO_U32;
@@ -167,7 +179,7 @@ export class ChunkManager {
 
         // Reset state + return handle to free-list.
         this.chunks[base + W.CI_OFFSET.state] = W.CS_EMPTY;
-        this.coordToHandle.delete(`${c.x},${c.y},${c.z}`);
+        this.coordToHandle.delete(this.coordKey(c, detailLevel));
         this.freeHandles.push(handle);
         return true;
     }
@@ -239,6 +251,27 @@ export class ChunkManager {
         return { handles, ssbo };
     }
 
+    // bug_hunt_62: per-LOD capped job list. Returns at most `cap` handles in
+    // `fromState` for chunks at `detailLevel`, padded to MAX_ACTIVE_CHUNKS.
+    // Engine uses this to give LOD0 gen priority: LOD1 gen cap dropped to 0
+    // while LOD0 has GENERATING backlog, so LOD0 finishes first.
+    buildJobListCapped(fromState: number, detailLevel: number, cap: number): { handles: number[]; ssbo: Uint32Array } {
+        const handles: number[] = [];
+        if (cap <= 0) {
+            return { handles, ssbo: new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF) };
+        }
+        for (const [_, handle] of this.coordToHandle) {
+            if (handles.length >= cap) break;
+            const b = handle * W.CHUNK_INFO_U32;
+            if (this.chunks[b + W.CI_OFFSET.state] !== fromState) continue;
+            if (this.chunks[b + W.CI_OFFSET.detailLevel] !== detailLevel) continue;
+            handles.push(handle);
+        }
+        const ssbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
+        ssbo.set(handles);
+        return { handles, ssbo };
+    }
+
     // Build the active-chunk list for the finalize pass.
     // Returns handles of chunks in (MESHED || DIRTY || MESHING) state.
     buildActiveList(): { handles: number[]; ssbo: Uint32Array } {
@@ -252,5 +285,71 @@ export class ChunkManager {
         const ssbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
         ssbo.set(handles);
         return { handles, ssbo };
+    }
+
+    // Front-to-back render order: closest active chunk to camera first,
+    // LOD0 before LOD1 at equal distance (closes visible LOD0/LOD1 seam).
+    // ponytail: squared-distance sort via Array.sort, no GPU readback. O(n log n),
+    // ~10k chunks/frame ceiling — measured <0.5ms in profile. Upgrade path:
+    // bitonic sort on GPU if CPU sort shows in flame graph.
+    // Single-LOD render rule: a LOD1 chunk whose world AABB overlaps any
+    // MESHED/DIRTY/MESHING LOD0 chunk is skipped from the render list. Each
+    // world voxel is drawn by exactly one LOD; the LOD0 remesh window after
+    // descending from LOD1 altitude no longer flickers between both.
+    buildActiveListSorted(cameraPos: [number, number, number]): { handles: number[]; ssbo: Uint32Array } {
+        const handleEntries: Array<{ h: number; d2: number; dl: number; cx: number; cy: number; cz: number }> = [];
+        // Collect MESHED LOD0 chunk coords. Key format mirrors coordKey but
+        // without detailLevel prefix (always 0 here).
+        const meshedLOD0: Set<string> = new Set();
+        for (const [_, handle] of this.coordToHandle) {
+            const b = handle * W.CHUNK_INFO_U32;
+            const s = this.chunks[b + W.CI_OFFSET.state];
+            const dl = this.chunks[b + W.CI_OFFSET.detailLevel];
+            if (dl !== 0) continue;
+            if (s !== W.CS_MESHED && s !== W.CS_DIRTY && s !== W.CS_MESHING) continue;
+            const cx = this.chunks[b + W.CI_OFFSET.coordX] | 0;
+            const cy = this.chunks[b + W.CI_OFFSET.coordY] | 0;
+            const cz = this.chunks[b + W.CI_OFFSET.coordZ] | 0;
+            meshedLOD0.add(`${cx},${cy},${cz}`);
+        }
+
+        for (const [_, handle] of this.coordToHandle) {
+            const b = handle * W.CHUNK_INFO_U32;
+            const s = this.chunks[b + W.CI_OFFSET.state];
+            if (s !== W.CS_MESHED && s !== W.CS_DIRTY && s !== W.CS_MESHING) continue;
+            const dl = this.chunks[b + W.CI_OFFSET.detailLevel];
+            const scale = W.worldScale(dl);
+            const dimWorld = W.CHUNK_DIM * scale;
+            const cx = this.chunks[b + W.CI_OFFSET.coordX] | 0;
+            const cy = this.chunks[b + W.CI_OFFSET.coordY] | 0;
+            const cz = this.chunks[b + W.CI_OFFSET.coordZ] | 0;
+            // Single-LOD rule: skip LOD1 chunk if any of its 8 overlapping
+            // LOD0 coords is MESHED. LOD1 covers 32 world blocks per axis =
+            // 2 LOD0 chunks per axis (cx*2 .. cx*2+1). Works for negatives:
+            // cx=-1 → world [-32,0) → LOD0 cx*2=-2, cx*2+1=-1. ✓
+            if (dl === 1) {
+                let skip = false;
+                for (let dx = cx * 2; !skip && dx <= cx * 2 + 1; dx++) {
+                    for (let dy = cy * 2; !skip && dy <= cy * 2 + 1; dy++) {
+                        for (let dz = cz * 2; !skip && dz <= cz * 2 + 1; dz++) {
+                            if (meshedLOD0.has(`${dx},${dy},${dz}`)) skip = true;
+                        }
+                    }
+                }
+                if (skip) continue;
+            }
+            const wcx = cx * dimWorld + dimWorld / 2;
+            const wcy = cy * dimWorld + dimWorld / 2;
+            const wcz = cz * dimWorld + dimWorld / 2;
+            const dx = wcx - cameraPos[0];
+            const dy = wcy - cameraPos[1];
+            const dz = wcz - cameraPos[2];
+            handleEntries.push({ h: handle, d2: dx*dx + dy*dy + dz*dz, dl, cx, cy, cz });
+        }
+        handleEntries.sort((a, b) => a.d2 - b.d2 || a.dl - b.dl);
+        const out = handleEntries.map(e => e.h);
+        const ssbo = new Uint32Array(W.MAX_ACTIVE_CHUNKS).fill(0xFFFFFFFF);
+        ssbo.set(out);
+        return { handles: out, ssbo };
     }
 }

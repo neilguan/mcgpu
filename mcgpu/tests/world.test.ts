@@ -240,6 +240,21 @@ describe('pure helpers', () => {
     });
 });
 
+describe('worldScale (Phase 3 LOD helper)', () => {
+    it('worldScale doubles world blocks per voxel per detailLevel (DH borrow)', () => {
+        // DH: EDhApiDetailLevel — BLOCK=0 (1^3), each level doubles footprint.
+        expect(W.worldScale(0)).toBe(1);
+        expect(W.worldScale(1)).toBe(2);
+        expect(W.worldScale(2)).toBe(4);
+        expect(W.worldScale(3)).toBe(8);
+    });
+
+    it('LOD1 chunk dim = 32 world blocks along each axis', () => {
+        expect(W.LOD1_CHUNK_DIM_WORLD).toBe(32);
+        expect(W.LOD1_CHUNK_DIM_WORLD).toBe(W.CHUNK_DIM * W.worldScale(1));
+    });
+});
+
 // Re-derive FACE_CORNERS + AO_OFFSETS via a simple geometric predicate and
 // confirm they match the Python-generated constants baked into src/world.ts.
 // This catches transcription typos when copying from

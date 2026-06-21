@@ -272,6 +272,7 @@ async function main() {
             const p = engine.perf;
             const ms = (us: number) => (us / 1000).toFixed(2) + 'ms';
             const br = engine.benchReport();
+            const lod = engine.countByLOD();
             // 144fps cap = 6.94ms budget. Show percentile frame time so
             // VSync doesn't hide perf changes. 1% low > 7ms = dropping frames.
             const budget = 6.94;
@@ -288,6 +289,8 @@ async function main() {
                 `pitch: ${(camera.pitch * 180 / Math.PI).toFixed(1)}°\n` +
                 `fwd: ${f[0].toFixed(3)} ${f[1].toFixed(3)} ${f[2].toFixed(3)}\n` +
                 `chunks: total=${engine.cm.coordToHandle.size} active(MESHED/DIRTY)=${p.activeChunks} visible=${p.drawCalls} (${visRatio} of active)\n` +
+                `LOD0: pending(GEN/GENED)=${lod.dl0Pending} active=${lod.dl0Active}  LOD1: pending=${lod.dl1Pending} active=${lod.dl1Active}\n` +
+                `dispatch: gen l0=${p.genLOD0} l1=${p.genLOD1}/${p.genLOD1Cap} (l0 pend ${p.lod0GenPending})  mesh l0=${p.meshLOD0} l1=${p.meshLOD1}/${p.meshLOD1Cap} (l0 pend ${p.lod0MeshPending})\n` +
                 `gen this frame: ${p.genChunks}  mesh: ${p.meshChunks}\n` +
                 `mirror: ${engine.cpuVoxels.size} cpu voxels (${engine.pendingReadbacks.size} readbacks in-flight)\n` +
                 `draw: ${p.drawCalls} calls, ~${(p.drawVerts / 1000).toFixed(0)}k verts (cap)\n` +

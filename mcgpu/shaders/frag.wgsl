@@ -42,19 +42,18 @@ fn atlasUV(localUV: vec2<f32>, tileIndex: u32) -> vec2<f32> {
 // negative-direction faces (frag worldPos is exactly integer on face plane;
 // tiny perspective-correction drift flipped floor() to wrong cell → shimmer).
 // (2) use readVoxelNeighborRO so chunk-boundary frags don't return AIR.
+// Phase 3 LOD: divide biased worldPos by worldScale so cellXYZ indexes the
+// 16³ chunk-local voxel array (each LOD1 voxel spans 2³ world blocks).
 fn perFragAO(worldPos: vec3<f32>, face: u32, chunkIdx: u32) -> f32 {
     let fd = FACE_DIR[face];
-    // Bias worldPos toward owning voxel by 0.5 along face axis before floor.
-    // +face: worldPos.coord on face plane = N+1 (face at +X side of voxel N);
-    //   bias +0.5 → floor gives N+1; subtract FACE_DIR (+1) → owning voxel N. ✓
-    // -face: worldPos.coord on face plane = N (face at -X side of voxel N);
-    //   bias -0.5 → floor gives N-1; subtract FACE_DIR (-1) → owning voxel N. ✓
-    // Float drift ±0.0001 absorbed by the 0.5 bias margin.
-    let biased = worldPos + vec3<f32>(fd) * 0.5;
-    let cellXYZ_world = vec3<i32>(floor(biased)) - fd;
     let ci = chunkTableRO.chunks[chunkIdx];
-    let worldBase = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ) * i32(CHUNK_DIM);
-    let cellXYZ = cellXYZ_world - worldBase;  // chunk-local owning voxel pos
+    let worldScale = f32(1u << ci.detailLevel);
+    // Bias worldPos toward owning voxel by 0.5 along face axis before floor.
+    // Then divide by worldScale so each cell = 1 LOD-voxel (covers worldScale world blocks).
+    let biased = (worldPos + vec3<f32>(fd) * 0.5) / vec3<f32>(worldScale);
+    let cellXYZ_world = vec3<i32>(floor(biased)) - fd;
+    let worldBase = vec3<i32>(ci.coordX, ci.coordY, ci.coordZ) * i32(CHUNK_DIM) * i32(worldScale);
+    let cellXYZ = cellXYZ_world - worldBase / vec3<i32>(i32(worldScale));  // chunk-local voxel index
 
     var ao: array<f32, 4>;
     for (var c: u32 = 0u; c < 4u; c = c + 1u) {

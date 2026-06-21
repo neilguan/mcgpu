@@ -51,10 +51,12 @@ structural patterns do:
 
 If any mode is missing, invoke it before doing work.
 
-## Tests — ALWAYS WRITE
+## Tests — ALWAYS WRITE, ALWAYS FIRST
 
-Tests are a regular part of work, not a separate phase. Every new module gets
-a `tests/<module>.test.ts` covering at minimum:
+Write tests BEFORE implementation (TDD). For any new pure function, bug fix,
+or behavior change: write the failing test first, see it fail, then
+implement until it passes. Tests are a regular part of work, not a separate
+phase. Every new module gets a `tests/<module>.test.ts` covering at minimum:
 
 * **Struct layout byte sizes** (StructInfo 64B, ChunkVertex 20B, etc.) — these
   MUST match the WGSL `struct` declarations byte-for-byte or the GPU reads
