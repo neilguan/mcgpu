@@ -196,7 +196,10 @@ describe('WGSL source invariants', () => {
         // reuse ridgedFbm directly. Catches accidental revert to a naive
         // `ridgedFbm * VALLEY_MULT` (which would produce parallel ridges,
         // not the valley-belt-at-zero-crossing pattern).
-        expect(src).toContain('tectonicInvert(simplex3(pValley))');
+        // bug_hunt_30: simplex3 dropped (single RNG path now). VALLEY now
+        // feeds perlin3 through tectonicInvert — same structural pattern,
+        // one noise source fewer to be biased.
+        expect(src).toContain('tectonicInvert(perlin3(pValley))');
     });
 
     it('gen.wgsl: 3D density function (sloped_cheese port), not heightmap', () => {

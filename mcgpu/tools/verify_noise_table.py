@@ -42,21 +42,21 @@ GRAD3_12 = GRAD3_PERLIN[:12]
 def hash3_pcg(x, y, z):
     """Strong 32-bit hash of 3 u32 inputs.
 
-    Ing9mersson-style hash: each input multiplied by distinct prime + rotated,
-    then PCG output function (xor-shift-mul-xor) for finalization. Verified
-    to distribute gradients uniformly (bug_hunt_28: earlier hash skewed).
+    bug_hunt_30 rewrite: clean xxHash-style H3 accumulation + PCG output
+    function. Each axis XOR'd in with a distinct odd multiplier (golden
+    ratio fractional + MurmurHash3 fmix32 constants) — odd multipliers
+    guarantee invertibility (no bit position collapses to 0). Two rounds
+    of PCG xor-shift-mul-xor give full avalanche.
     """
-    # Mix each axis with rotation so (x,0,0) doesn't map to nearby values.
-    x = (x * 374761393) & 0xFFFFFFFF
-    y = (y * 668265263) & 0xFFFFFFFF
-    z = (z * 2147483647) & 0xFFFFFFFF
-    # xor-fold axes together with rotation per axis
-    h = (x ^ ((y << 17) | (y >> 15)) ^ ((z << 11) | (z >> 21))) & 0xFFFFFFFF
-    # PCG output function: full avalanche on bit changes
+    # H3-style accumulation: odd multipliers guarantee no bit collapses.
+    h = (x * 0x9E3779B1) & 0xFFFFFFFF
+    h = (h ^ ((y * 0x85EBCA77) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    h = (h ^ ((z * 0xC2B2AE3D) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    # PCG output function: full avalanche on bit changes.
     h = (h ^ (h >> 16)) & 0xFFFFFFFF
-    h = (h * 2246822519) & 0xFFFFFFFF
+    h = (h * 0x9E3779B1) & 0xFFFFFFFF
     h = (h ^ (h >> 13)) & 0xFFFFFFFF
-    h = (h * 3266489917) & 0xFFFFFFFF
+    h = (h * 0x85EBCA77) & 0xFFFFFFFF
     h = (h ^ (h >> 16)) & 0xFFFFFFFF
     return h
 
