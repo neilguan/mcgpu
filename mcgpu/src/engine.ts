@@ -731,17 +731,23 @@ export class Engine {
         const cx = W.worldToChunk(this.camera.pos[0]);
         const cz = W.worldToChunk(this.camera.pos[2]);
         const cy = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);  // surface chunks only for spawn
-        for (let dx = -2; dx <= 2; dx++) {
-            for (let dz = -2; dz <= 2; dz++) {
-                if (this.pendingHeightmapReadbacks.size >= this.MAX_INFLIGHT_HEIGHTMAP_READBACKS) return;
-                const h = this.cm.find({ x: cx + dx, y: cy, z: cz + dz });
-                if (h === null) continue;
-                if (this.cpuHeightmaps.has(h)) continue;
-                if (this.pendingHeightmapReadbacks.has(h)) continue;
-                const st = this.cm.getState(h);
-                // Heightmap is written by gen.wgsl; safe to read once state >= GENERATED.
-                if (st < W.CS_GENERATED) continue;
-                this.scheduleHeightmapReadback(h);
+        // bug_hunt_37: was cy-only (1 level). New tectonic continent bands push
+        // surface above sea level (mountain band scales 6-source sum × 1.5 +
+        // weathering); surface worldY can reach 100+ → chunk cy=6+. Scan the
+        // spawn-relevant slab (cy..cy+8) so HM mirror covers the full scan range.
+        for (let dy = 0; dy <= 8; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+                for (let dz = -2; dz <= 2; dz++) {
+                    if (this.pendingHeightmapReadbacks.size >= this.MAX_INFLIGHT_HEIGHTMAP_READBACKS) return;
+                    const h = this.cm.find({ x: cx + dx, y: cy + dy, z: cz + dz });
+                    if (h === null) continue;
+                    if (this.cpuHeightmaps.has(h)) continue;
+                    if (this.pendingHeightmapReadbacks.has(h)) continue;
+                    const st = this.cm.getState(h);
+                    // Heightmap is written by gen.wgsl; safe to read once state >= GENERATED.
+                    if (st < W.CS_GENERATED) continue;
+                    this.scheduleHeightmapReadback(h);
+                }
             }
         }
     }
@@ -802,10 +808,12 @@ export class Engine {
         const surfaceAnchorY = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
         let maxY: number | null = null;
         let scanned = 0, cold = 0, solidFound = 0;
-        // Scan cy=0..+3 (4 levels): surface lives in chunk cy=0..1 (worldY 0..31)
+        // Scan cy=0..+8 (9 levels): surface lives in chunk cy=0..3 (worldY 0..63)
         // since surfaceAnchorY=0 + ELEV_MULT=14 gives mean ~y=44 → worldY 44 ≈
-        // chunk cy=2..3. Extra +1 level margin for peaks.
-        for (let dy = 0; dy <= 3; dy++) {
+        // chunk cy=2..3. bug_hunt_37: bumped from 4 (cy=0..3) to 9 levels —
+        // continent-band mountain surfaces can push worldY above 63 (the old
+        // cap) when CONTINENT_MOUNT_MULT=1.5 amplifies the 6-source sum.
+        for (let dy = 0; dy <= 8; dy++) {
             for (let dz = -radius; dz <= radius; dz++) {
                 for (let dx = -radius; dx <= radius; dx++) {
                     const h = this.cm.find({ x: cx + dx, y: surfaceAnchorY + dy, z: cz + dz });
