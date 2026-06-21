@@ -349,23 +349,17 @@ fn main(
                 let wpos = worldBase + lp_corner * vec3<i32>(worldScale)
                          + vec3<i32>(cornerScale) * corner_off;
 
-                // bug_hunt_49: UV scaled by rect (w, h) so fract() in frag
-                // shader gives per-block tiling. FACE_UV table indexed to pick
-                // which corner gets uv=(0,0) vs (w,0) etc — same CCW convention
-                // as FACE_CORNERS so UVs align with geometry (no mirrored tex).
-                // For non-swap faces: c1,c2 step +u (w-extent), c2,c3 step +v.
-                // For swap faces {1,2,5}: c1,c2 step +v (h-extent), c2,c3 step +u.
+                // bug_hunt_51: UV u-component maps to mask-v (world Z) on +X/-X
+                // faces, not mask-u. Scaling su by w (mask-u extent) stretches
+                // the texture when w != h. Fix: su=h, sv=w for +X/-X.
+                // Other faces (Y/Z) have UV u ↔ mask-u, keep su=w, sv=h.
+                // Verified by tools/verify_greedy_uv_axis.py.
                 let base_uv = FACE_UV[f * 4u + c];
-                var su: f32 = 1.0;  // scalar on u-component of UV
-                var sv: f32 = 1.0;  // scalar on v-component of UV
-                if (swap_uv) {
-                    // c1 moves in v-axis of mask (h), c3 moves in u-axis (w).
-                    // UV u-component tied to c3-direction (w), v to c1 (h).
-                    su = f32(w);
-                    sv = f32(h);
-                } else {
-                    su = f32(w);
-                    sv = f32(h);
+                var su: f32 = f32(w);
+                var sv: f32 = f32(h);
+                if (f == 0u || f == 1u) {
+                    su = f32(h);
+                    sv = f32(w);
                 }
                 let uv = vec2<f32>(base_uv.x * su, base_uv.y * sv);
                 corners[c] = packVertex(wpos, uv, f, ao, blockId);
