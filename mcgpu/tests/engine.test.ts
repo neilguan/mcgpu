@@ -13,9 +13,9 @@ describe('engine constants', () => {
     });
 
     it('RENDER_RADIUS yields expected chunk count (cylinder sanity)', () => {
-        // r=8 -> 17x17 = 289 horizontal cells * 7 vertical = 2023 chunks.
-        // All chunks must fit under MAX_CHUNKS (2048).
-        const expected = (2 * RENDER_RADIUS + 1) * (2 * RENDER_RADIUS + 1) * 7;
+        // r=8 -> 17x17 = 289 horizontal cells * 5 vertical = 1445 chunks.
+        // All chunks must fit under MAX_CHUNKS (32768).
+        const expected = (2 * RENDER_RADIUS + 1) * (2 * RENDER_RADIUS + 1) * 5;
         expect(expected).toBeLessThan(W.MAX_CHUNKS);
         expect(expected).toBeGreaterThan(0);
     });

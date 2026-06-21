@@ -135,60 +135,41 @@ fn main(
         biomeId = biomeFromTempHumid(chunkCoord.x, chunkCoord.z);
     }
 
-    // tectonic: 3D density function (sloped_cheese port). Solid voxel iff
-    // density > 0. Replaces the old heightmap+cave-threshold approach which
-    // produced thin 5-block crusts ("floating islands" feel). Now solid fills
-    // naturally below surface all the way down to deep-floor ramp.
-    //
-    // density = (surfaceHeight - worldY)             // surface gradient
-    //         + cave_carve(worldPos)                 // negative: carves tunnels
-    //         + deep_floor_ramp(worldY)              // positive: solidifies deep
-    //
-    // Above surface: density < 0 → air (or water if below sea level).
-    // Below surface: density > 0 → solid. Caves are local negative density
-    // regions poked through the solid volume → natural 3D tunnels.
-    const DENSITY_VERT_SLOPE : f32 = 1.0;
-    const CAVE_STRENGTH      : f32 = 25.0;
-    const CAVE_THRESH        : f32 = 0.62;
-    const DEEP_FLOOR_Y       : i32 = -200;
-    const DEEP_FLOOR_RAMP    : f32 = 2.0;
-    const SEA_LEVEL          : i32 = TECTONIC_SEA_LEVEL;
-
     for (var ly: u32 = 0u; ly < CHUNK_DIM; ly = ly + 1u) {
         let wpos = worldBase + vec3<i32>(i32(lx), i32(ly), i32(lz)) * vec3<i32>(worldScale);
         let worldY = wpos.y;
         let vIdx = slot * CHUNK_VOL + voxelIndex(vec3<u32>(lx, ly, lz));
 
-        // 3D cave noise: ridgedFbm 3D in [0,1]. Carve band: noise > 0.62.
-        let caveNoise = ridgedFbm(vec3<f32>(wpos) * 0.015, 3);
-        var caveBias: f32 = 0.0;
-        if (caveNoise > CAVE_THRESH) {
-            caveBias = (caveNoise - CAVE_THRESH) * -CAVE_STRENGTH * (1.0 / (1.0 - CAVE_THRESH));
-        }
-
-        // Deep floor: ramps density UP as worldY plunges below DEEP_FLOOR_Y.
-        let deepBoost = f32(max(0, DEEP_FLOOR_Y - worldY)) * DEEP_FLOOR_RAMP;
-
-        // Surface gradient: positive below surface, negative above.
-        let surfaceBias = (f32(surfaceHeight) - f32(worldY)) * DENSITY_VERT_SLOPE;
-
-        let density = surfaceBias + caveBias + deepBoost;
-
         var blockId: u32 = BLOCK_AIR;
-        if (density > 0.0) {
-            // Solid: pick biome block based on depthBelowSurface (computed from
-            // density gradient's zero crossing, not from a hard threshold).
-            // Depth where density crosses 0 == surfaceHeight (deep caves carve
-            // below naturally). Use surfaceHeight for surf/dirt/stone layering.
+        if (worldY <= surfaceHeight) {
             blockId = dispatch_biome_block(biomeId, wpos, worldY, surfaceHeight);
-        } else if (worldY <= SEA_LEVEL) {
-            // Below sea level + not solid → water.
-            blockId = 9u;
         }
 
         // Bedrock veins at extreme depth.
         if (worldY < -512 && hash01(vec3<u32>(wpos + vec3<i32>(99,0,0))) > 0.997) {
             blockId = 10u;
+        }
+
+        // go-crazy #3: worm-tunnel caves. 8 directional walks via hashed offset field.
+        // ponytail: 8 hardcoded seeds; ceiling = visible tunnel density ~ matches
+        // vanilla cave frequency. Upgrade: parametrize seed count via FrameUbo.
+        // bug_hunt_11: was surfaceHeight - 4 → carves began 5 below surface,
+        // leaving only 5 blocks of solid terrain visible (grass + 3 dirt + 1
+        // stone) before everything got chewed to caves. Push to -16 so surface
+        // shows a proper 17-block-deep solid crust (grass + 3 dirt + 13 stone).
+        if ((frame.genFlags & GEN_FLAG_WORM_CAVES) != 0u
+            && worldY < surfaceHeight - 16) {
+            for (var w: i32 = 0; w < 8; w = w + 1) {
+                let seed = vec3<i32>(w * 31 + 7, w * 17 + 3, w * 13 + 5);
+                let wormPos = vec3<f32>(wpos) * WORM_FREQ + vec3<f32>(f32(seed.x), f32(seed.y), f32(seed.z));
+                let n = simplex3(wormPos);
+                // Carve if within radius of worm tunnel centerline (n near 0).
+                if (abs(n) < 0.06) {
+                    blockId = BLOCK_AIR;
+                    if (worldY < -48) { blockId = 21u; }  // lava floor
+                    break;
+                }
+            }
         }
 
         writeVoxel(slot, vec3<u32>(lx, ly, lz), blockId);
