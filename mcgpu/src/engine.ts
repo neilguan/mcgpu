@@ -320,7 +320,19 @@ export class Engine {
         const lpcz = Math.floor(this.camera.pos[2] / (W.CHUNK_DIM * lodScale));
         const r1 = RENDER_RADIUS_LOD1;
         const rY1 = RENDER_RADIUS_Y_LOD1;
-        const anchorY = this.playerSpawned ? pcy : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
+        // LOD0 cube Y anchored at sea-level when player is ABOVE sea level
+        // (flying up, mountain climbing) — cube stays where the world is
+        // (ground at y=0..62) so lighting/terrain remains in LOD0 view.
+        // When player is BELOW sea level (caves), cube follows player down
+        // so cave surroundings stay covered. min(pcy, seaY) does both:
+        //   player y=112 → anchor=0 → cube covers [-48,48] = ground ✓
+        //   player y=11  → anchor=0 → cube covers [-48,48] = surface ✓
+        //   player y=-60 → anchor=-4 → cube covers [-80,-16] = caves ✓
+        // Previously anchor followed player Y always → at y=112 cube was at
+        // Y=[64,176] (all air, no terrain) → "all LOD0 disappeared" when
+        // flying from y=11 to y=112.
+        const seaChunkY = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
+        const anchorY = this.playerSpawned ? Math.min(pcy, seaChunkY) : seaChunkY;
         // LOD1 cube Y anchored at sea-level, NOT player Y. Surface world is
         // loosely plane-of-sea-level; LOD1=Y cube of ±rY1 chunks (±128 blocks
         // around sea level) covers surface + close caves. Anchoring stable
