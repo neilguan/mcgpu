@@ -67,9 +67,13 @@ fn perFragAO(worldPos: vec3<f32>, face: u32, chunkIdx: u32) -> f32 {
     // Bilinear along tangent axes. FACE_CORNERS[face*4+0..3] are CCW with
     // c0=(low,low), c1=(high,low), c2=(high,high), c3=(low,high). Each corner
     // offset increments by +1 along one tangent axis going c0→c1 and c0→c3.
-    // Per-face (u,v) = fract(worldPos) components:
+    // bug_hunt_74: LOD1 voxel spans `worldScale` world blocks; fract() must
+    // be in voxel units (worldPos / worldScale) not world units. Old fract
+    // (worldPos) gave 0.0/0.5 for LOD1 cells (2 world blocks wide) → AO
+    // changed once per 2-block stride instead of per-cell → "strange with LOD".
+    // Per-face (u,v) = fract(worldPos / worldScale) components:
     //   0=+X(uy,vz) 1=-X(uz,vy) 2=+Y(uz,vx) 3=-Y(ux,vz) 4=+Z(ux,vy) 5=-Z(uy,vx)
-    let f = fract(worldPos);
+    let f = fract(worldPos / vec3<f32>(worldScale));
     var u: f32;
     var v: f32;
     if (face == 0u)      { u = f.y; v = f.z; }
