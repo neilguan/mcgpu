@@ -99,6 +99,19 @@ describe('WGSL source invariants', () => {
         expect(src).toContain('discard');
     });
 
+    it('gen.wgsl: no detail-level octave cut (bug_hunt_68)', () => {
+        // Octave cut (CONT_OCTAVES - dl etc.) made terrain DIFFERENT at LOD1
+        // vs LOD0 → mountains smaller + geometry mismatch at boundary.
+        // All LODs must use the same noise function; quality reduction comes
+        // from spatial resolution (worldScale), not from cutting octaves.
+        const src = readShader('gen.wgsl').replace(/\/\/[^\n]*/g, '');
+        expect(src).toContain('let cont_octaves  = CONT_OCTAVES');
+        expect(src).toContain('let mount_octaves = MOUNT_OCTAVES');
+        // Must NOT contain the old max() octave cut.
+        expect(src).not.toMatch(/CONT_OCTAVES\s*-\s*dl/);
+        expect(src).not.toMatch(/MOUNT_OCTAVES\s*-\s*dl/);
+    });
+
     it('common.wgsl: ChunkInfo is 16 u32 fields (64B, no _pad0)', () => {
         // Ponytail: removing _pad0 collapses the struct to 64B (matches old impl).
         const src = readShader('common.wgsl');

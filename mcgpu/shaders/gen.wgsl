@@ -228,16 +228,28 @@ fn main(
         worldBase.z + i32(lz) * worldScale
     );
 
-    // Detail-level octave cut: tier N uses (BASE - N) octaves per source.
-    // tectonic: each source has its own _OCTAVES const; apply the same tier cut.
-    // Phase 3: LOD1 cuts 1 octave per source to reduce distant noise complexity.
+    // bug_hunt_68: octave cut per detailLevel REMOVED. Was:
+    //   cont_octaves = max(2, CONT_OCTAVES - dl);  etc.
+    // At LOD1 (dl=1), mount_octaves dropped 2→1 → ridgedFbm lost octave →
+    // mountains lost peaks → LOD1 mountains smaller than LOD0. Worse: the
+    // noise FUNCTION itself changed per LOD → terrain at same world (X,Z)
+    // differed between LOD0 and LOD1 → geometry mismatch at every LOD0/LOD1
+    // boundary → "culling doesn't work with borders" + visible LOD1 surface
+    // poking through LOD0 air pockets.
+    // Fix: use full octave count at all LODs. LOD already reduces quality
+    // via spatial resolution (worldScale=2 samples at 2-block spacing).
+    // ponytail: LOD1 gen cost rises (full octaves vs cut), but LOD1 chunks
+    // are 8x fewer per world volume → net GPU time still manageable.
+    // Upgrade path: LOD2+ could reintroduce octave cut IF terrain mismatch
+    // is hidden behind distance fog (LOD2 is far enough that peak loss is
+    // imperceptible). Don't do this for LOD1 — the boundary is visible.
     let dl = i32(ci.detailLevel);
-    let cont_octaves  = max(2, CONT_OCTAVES - dl);
-    let elev_octaves  = max(2, ELEV_OCTAVES - dl);
-    let hill_octaves  = max(1, HILL_OCTAVES - dl);
-    let ridge_octaves = max(1, RIDGE_OCTAVES - dl);
-    let valley_octaves = max(1, VALLEY_OCTAVES - dl);
-    let mount_octaves = max(1, MOUNT_OCTAVES - dl);
+    let cont_octaves  = CONT_OCTAVES;
+    let elev_octaves  = ELEV_OCTAVES;
+    let hill_octaves  = HILL_OCTAVES;
+    let ridge_octaves = RIDGE_OCTAVES;
+    let valley_octaves = VALLEY_OCTAVES;
+    let mount_octaves = MOUNT_OCTAVES;
 
     let pCont   = vec3<f32>(f32(colPos.x), 0.0, f32(colPos.y)) * vec3<f32>(CONT_FREQ);
     let pElev   = vec3<f32>(f32(colPos.x), 0.0, f32(colPos.y)) * vec3<f32>(ELEV_FREQ);
@@ -318,7 +330,15 @@ fn main(
 
         var blockId: u32 = BLOCK_AIR;
         if (worldY <= surfaceHeight) {
-            blockId = dispatch_biome_block(biomeId, wpos, worldY, surfaceHeight);
+            // bug_hunt_69: snap surface to worldScale grid so the topmost
+            // solid voxel lands at depth=0 (grass/sand) not depth=1 (dirt).
+            // At LOD1 (worldScale=2), worldY steps by 2; if surfaceHeight is
+            // odd relative to worldBase.y, the loop hits surfaceHeight-1
+            // (dirt) and surfaceHeight+1 (air) — grass never placed → far
+            // grass fields look like dirt/grass patchwork.
+            let surfY_aligned = worldBase.y
+                + ((surfaceHeight - worldBase.y) / worldScale) * worldScale;
+            blockId = dispatch_biome_block(biomeId, wpos, worldY, surfY_aligned);
         }
 
         // Bedrock veins at extreme depth.
