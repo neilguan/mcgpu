@@ -20,6 +20,15 @@ export const MAX_ACTIVE_CHUNKS = 10922;
 export const MAX_VERTS_PER_CHUNK = 16384;
 export const MAX_VERTS = MAX_ACTIVE_CHUNKS * MAX_VERTS_PER_CHUNK;
 
+// bug_hunt_67: LOD0 cube geometry. Exported from world.ts instead of
+// engine.ts to avoid gpu.ts→engine.ts circular dependency (gpu.ts must
+// allocate the LOD0 cube meshed SSBO whose size derives from these).
+// engine.ts still re-exports these for its own callers; SSBO mirrors layout
+// (17·7·17 = 2023 slots) pinned by tests/world.test.ts.
+export const RENDER_RADIUS = 8;
+export const RENDER_RADIUS_Y = 3;
+export const LOD0_CUBE_SLOTS = (2 * RENDER_RADIUS + 1) * (2 * RENDER_RADIUS_Y + 1) * (2 * RENDER_RADIUS + 1);
+
 // Chunk state machine (must match common.wgsl CS_*)
 export const CS_EMPTY           = 0;
 export const CS_GENERATING      = 1;

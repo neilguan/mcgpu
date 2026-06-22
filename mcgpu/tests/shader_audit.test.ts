@@ -83,6 +83,22 @@ describe('WGSL source invariants', () => {
         expect(src).not.toContain('atomicAdd(&drawBuf.drawCount');
     });
 
+    it('common.wgsl: lod0CubeMeshed SSBO bound at binding 10 (read-only storage)', () => {
+        // bug_hunt_67: frag.wgsl reads lod0CubeMeshed[~] to discard LOD1 frags
+        // whose LOD0 chunk overlap is meshed. SSBO must be read-only storage.
+        const src = readShader('common.wgsl');
+        expect(src).toMatch(/@group\(0\)\s+@binding\(10\)\s+var<storage,\s*read>\s+lod0CubeMeshed/);
+    });
+
+    it('frag.wgsl: LOD1 chunk frag discards when LOD0 cube says meshed', () => {
+        // bug_hunt_67: closes "geometry divergence at boundary" — LOD1 coarser
+        // surface no longer visible through LOD0 detailed air pockets.
+        const src = readShader('frag.wgsl');
+        expect(src).toContain('ci.detailLevel == 1u');
+        expect(src).toContain('lod0MeshedAt(in.worldPos, frame.playerChunkY)');
+        expect(src).toContain('discard');
+    });
+
     it('common.wgsl: ChunkInfo is 16 u32 fields (64B, no _pad0)', () => {
         // Ponytail: removing _pad0 collapses the struct to 64B (matches old impl).
         const src = readShader('common.wgsl');

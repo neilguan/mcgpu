@@ -357,6 +357,36 @@ export class ChunkManager {
         return { handles, ssbo };
     }
 
+    // bug_hunt_67: build LOD0 cube meshed-state map for frag-stage LOD1 discard.
+    // Indexed by (cy+rY)*(2r+1)*(2r+1) + (cx+r)*(2r+1) + (cz+r) relative to
+    // LOD0 anchor (lastPlayerChunk). Entry: 1 if state is MESHED/DIRTY/MESHING,
+    // else 0. Called from renderFrame; size 2023 u32 = ~8KB write/frame (trivial).
+    buildLod0CubeMeshed(anchor: [number, number, number]): Uint32Array {
+        const out = new Uint32Array(W.LOD0_CUBE_SLOTS).fill(0);
+        const dxDim = 2 * W.RENDER_RADIUS + 1;
+        const dzDim = 2 * W.RENDER_RADIUS + 1;
+        for (const [_, handle] of this.coordToHandle) {
+            const b = handle * W.CHUNK_INFO_U32;
+            if (this.chunks[b + W.CI_OFFSET.detailLevel] !== 0) continue;
+            const s = this.chunks[b + W.CI_OFFSET.state];
+            if (s !== W.CS_MESHED && s !== W.CS_DIRTY && s !== W.CS_MESHING) continue;
+            const cx = this.chunks[b + W.CI_OFFSET.coordX] | 0;
+            const cy = this.chunks[b + W.CI_OFFSET.coordY] | 0;
+            const cz = this.chunks[b + W.CI_OFFSET.coordZ] | 0;
+            const dx = cx - anchor[0];
+            const dy = cy - anchor[1];
+            const dz = cz - anchor[2];
+            if (dx < -W.RENDER_RADIUS || dx > W.RENDER_RADIUS) continue;
+            if (dy < -W.RENDER_RADIUS_Y || dy > W.RENDER_RADIUS_Y) continue;
+            if (dz < -W.RENDER_RADIUS || dz > W.RENDER_RADIUS) continue;
+            const ix = (dx + W.RENDER_RADIUS);
+            const iy = (dy + W.RENDER_RADIUS_Y);
+            const iz = (dz + W.RENDER_RADIUS);
+            out[iy * dxDim * dzDim + ix * dzDim + iz] = 1;
+        }
+        return out;
+    }
+
     // Front-to-back render order: closest active chunk to camera first,
     // LOD0 before LOD1 at equal distance (closes visible LOD0/LOD1 seam).
     // ponytail: squared-distance sort via Array.sort, no GPU readback. O(n log n),

@@ -87,6 +87,17 @@ fn perFragAO(worldPos: vec3<f32>, face: u32, chunkIdx: u32) -> f32 {
 
 @fragment
 fn main(in: VsOut) -> @location(0) vec4<f32> {
+    let ci = chunkTableRO.chunks[in.chunkIdx];
+
+    // bug_hunt_67: LOD1 chunk frag — discard if its LOD0 overlap chunk is
+    // meshed (LOD0 geometry covers this world voxel; simpler LOD1 surface
+    // wouldn't match it). Closes the "geometry divergence at boundary"
+    // symptom: LOD1 chunk's coarser surface is no longer visible through
+    // LOD0 detailed air pockets at the LOD0/LOD1 boundary.
+    if (ci.detailLevel == 1u && lod0MeshedAt(in.worldPos, frame.playerChunkY)) {
+        discard;
+    }
+
     let tile = tileForFace(in.blockId, in.face);
     // bug_hunt_49: fract() per-block tiling. Mesher emits UV scaled by rect
     // (w,h); fract wraps to [0,1] so each block within a merged rect samples

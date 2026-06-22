@@ -214,6 +214,86 @@ describe('ChunkManager', () => {
         });
     });
 
+    // bug_hunt_67: buildLod0CubeMeshed emits per-cube-slot meshed flag for
+    // frag-stage LOD1 discard. Anchor is lastPlayerChunk (LOD0 cube center).
+    // Slot indexed: out[iy * dxDim * dzDim + ix * dzDim + iz]. Only LOD0
+    // chunks in MESHED/DIRTY/MESHING state set the bit.
+    describe('buildLod0CubeMeshed', () => {
+        it('sets 1 at anchor-relative position of meshed LOD0 chunks', () => {
+            // Anchor at chunk (0,0,0). Allocate LOD0 chunk at (1,0,0), MESHED.
+            const h = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;
+            cm.setState(h, W.CS_MESHED);
+            const map = cm.buildLod0CubeMeshed([0, 0, 0]);
+            const r = W.RENDER_RADIUS;
+            const rY = W.RENDER_RADIUS_Y;
+            const dxDim = 2 * r + 1;
+            const dzDim = 2 * r + 1;
+            // chunk (1,0,0): iy=0+rY, ix=1+r, iz=0+r
+            const idx = (0 + rY) * dxDim * dzDim + (1 + r) * dzDim + (0 + r);
+            expect(map[idx]).toBe(1);
+            // Another LOD0 at (-1, +1, 0) DIRTY:
+            const h2 = cm.allocate({ x: -1, y: 1, z: 0 }, 0)!;
+            cm.setState(h2, W.CS_DIRTY);
+            const map2 = cm.buildLod0CubeMeshed([0, 0, 0]);
+            const idx2 = (1 + rY) * dxDim * dzDim + (-1 + r) * dzDim + (0 + r);
+            expect(map2[idx2]).toBe(1);
+        });
+
+        it('leaves 0 for GENERATING / GENERATED / EMPTY LOD0 chunks (not meshed)', () => {
+            cm.allocate({ x: 2, y: 0, z: 0 }, 0);  // GENERATING default
+            const generated = cm.allocate({ x: 3, y: 0, z: 0 }, 0)!;
+            cm.setState(generated, W.CS_GENERATED);
+            const map = cm.buildLod0CubeMeshed([0, 0, 0]);
+            const r = W.RENDER_RADIUS;
+            const rY = W.RENDER_RADIUS_Y;
+            const dxDim = 2 * r + 1;
+            const dzDim = 2 * r + 1;
+            const idxGen = (0 + rY) * dxDim * dzDim + (2 + r) * dzDim + (0 + r);
+            const idxGen2 = (0 + rY) * dxDim * dzDim + (3 + r) * dzDim + (0 + r);
+            expect(map[idxGen]).toBe(0);
+            expect(map[idxGen2]).toBe(0);
+        });
+
+        it('excludes LOD1 chunks (only LOD0 detailLevel counted)', () => {
+            // LOD1 chunk at (1,0,0) MESHED — must NOT set cube bit (LOD1 cube is
+            // separate geometry, frag.wgsl only samples LOD0 cube coverage here).
+            const h = cm.allocate({ x: 1, y: 0, z: 0 }, 1)!;
+            cm.setState(h, W.CS_MESHED);
+            const map = cm.buildLod0CubeMeshed([0, 0, 0]);
+            const r = W.RENDER_RADIUS;
+            const rY = W.RENDER_RADIUS_Y;
+            const dxDim = 2 * r + 1;
+            const dzDim = 2 * r + 1;
+            const idx = (0 + rY) * dxDim * dzDim + (1 + r) * dzDim + (0 + r);
+            expect(map[idx]).toBe(0);
+        });
+
+        it('skips LOD0 chunks outside the cube (anchor-relative)', () => {
+            // Allocate LOD0 chunk at anchor + RENDER_RADIUS + 1 — outside cube.
+            // buildLod0CubeMeshed must skip it (no index OOB). Map stays valid.
+            const h = cm.allocate({ x: W.RENDER_RADIUS + 1, y: 0, z: 0 }, 0)!;
+            cm.setState(h, W.CS_MESHED);
+            const map = cm.buildLod0CubeMeshed([0, 0, 0]);
+            expect(map.length).toBe(W.LOD0_CUBE_SLOTS);
+            // All zeros — out-of-cube chunk didn't write.
+            let nonzero = 0;
+            for (let i = 0; i < map.length; i++) if (map[i] !== 0) nonzero++;
+            expect(nonzero).toBe(0);
+        });
+
+        it('MESHING state counts as meshed (in-flight remesh still covers voxel)', () => {
+            const h = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;
+            cm.setState(h, W.CS_MESHING);
+            const map = cm.buildLod0CubeMeshed([0, 0, 0]);
+            const r = W.RENDER_RADIUS;
+            const rY = W.RENDER_RADIUS_Y;
+            const dxDim = 2 * r + 1;
+            const dzDim = 2 * r + 1;
+            const idx = (0 + rY) * dxDim * dzDim + (1 + r) * dzDim + (0 + r);
+            expect(map[idx]).toBe(1);
+        });
+    });
+
     it('buildJobList returns only chunks in requested state', () => {
         const a = cm.allocate({ x: 0, y: 0, z: 0 }, 0)!;
         const b = cm.allocate({ x: 1, y: 0, z: 0 }, 0)!;

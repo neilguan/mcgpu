@@ -41,6 +41,7 @@ export interface GpuResources {
     jobListActive: GPUBuffer;
     chunkVertexCounts: GPUBuffer;
     columnHeightmaps: GPUBuffer;  // bug_hunt_23: CC IHeightMap
+    lod0CubeMeshed: GPUBuffer;     // bug_hunt_67: per-frag LOD1 discard lookup
     frameUbo: GPUBuffer;
     // Atlas
     atlasTexture: GPUTexture;
@@ -159,6 +160,17 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
 
+    // bug_hunt_67: LOD0 cube meshed-state map, ~8KB SSBO indexed by cube-relative
+    // (dx,dy,dz) ∈ [-r,+r]³. CPU writes 1/0 per cube slot each frame after
+    // allocation. frag.wgsl reads per-LOD1-frag; if corresponding LOD0 chunk is
+    // meshed the frag discards (L0 covers the voxel; L1 coarse surface shouldn't
+    // show through the LOD0 air pockets at the LOD0/LOD1 boundary).
+    const lod0CubeMeshed = device.createBuffer({
+        size: W.LOD0_CUBE_SLOTS * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(lod0CubeMeshed, 0, new Uint32Array(W.LOD0_CUBE_SLOTS));
+
     const frameUbo = device.createBuffer({
         size: W.FRAME_UBO_BYTES,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -186,6 +198,10 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
             // bug_hunt_23: CC IHeightMap SSBO. Written by gen.wgsl, read by
             // engine.findSpawnYFromHeightmap() via copyBufferToBuffer readback.
             { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },                            // columnHeightmaps (rw)
+            // bug_hunt_67: LOD0 cube meshed-state map (read-only FRAGMENT-stage lookup).
+            // Bound read-only here so compute pass sees consistent layout, but compute
+            // shaders don't sample it — only frag.wgsl's lod0MeshedAt() reads.
+            { binding: 10, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
             { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },                     // atlasTexture
         ],
     });
@@ -204,10 +220,12 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     // Render pass only: atlasSampler(4), blockTableSsbo(5), atlasTexture(11),
     // vertexSSBOView(12). bug_hunt_53: voxelArenaRO(13)+chunkTableRO(14) for
     // per-frag AO (FRAGMENT stage reads voxel data).
+    // bug_hunt_67: +lod0CubeMeshed(10) for LOD1 frag discard at LOD0 boundary.
     const bgLayout0Render = device.createBindGroupLayout({
         entries: [
             { binding: 4,  visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
             { binding: 5,  visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+            { binding: 10, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
             { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
             { binding: 12, visibility: GPUShaderStage.VERTEX,   buffer: { type: 'read-only-storage' } },
             { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
@@ -229,6 +247,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
                 { binding: 6, resource: { buffer: jobListBuffer } },
                 { binding: 7, resource: { buffer: chunkVertexCounts } },
                 { binding: 9, resource: { buffer: columnHeightmaps } },
+                { binding: 10, resource: { buffer: lod0CubeMeshed } },
                 { binding: 11, resource: atlasTexture.createView() },
             ],
         });
@@ -237,11 +256,13 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
 
     // Render pass bind group — no binding 2 (read_write) to avoid sync-scope conflict.
     // bug_hunt_53: bindings 13/14 = voxelArena + chunkTable, read-only for FRAGMENT.
+    // bug_hunt_67: binding 10 = lod0CubeMeshed for LOD1 frag discard.
     const bgRender = device.createBindGroup({
         layout: bgLayout0Render,
         entries: [
             { binding: 4,  resource: atlasSampler },
             { binding: 5,  resource: { buffer: blockTableSsbo } },
+            { binding: 10, resource: { buffer: lod0CubeMeshed } },
             { binding: 11, resource: atlasTexture.createView() },
             { binding: 12, resource: { buffer: vertexSSBO } },
             { binding: 13, resource: { buffer: voxelArena } },
@@ -352,7 +373,7 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<GpuResources> 
     return {
         device, context, format,
         voxelArena, chunkTable, vertexSSBO, drawBuf, blockTableSsbo,
-        jobListGen, jobListMesh, jobListActive, chunkVertexCounts, columnHeightmaps, frameUbo,
+        jobListGen, jobListMesh, jobListActive, chunkVertexCounts, columnHeightmaps, lod0CubeMeshed, frameUbo,
         atlasTexture, atlasSampler,
     bgLayout0, bgLayout1,
     bindGroup0, bindGroup1, bgRender,

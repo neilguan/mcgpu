@@ -98,6 +98,15 @@ describe('struct byte sizes match WGSL layout', () => {
         expect(W.FU_OFFSET.selZ).toBe(55);
     });
 
+    // bug_hunt_67: LOD0 cube geometry — exported from world.ts to break the
+    // gpu→engine dependency cycle. SSBO size and shader layout depend on these.
+    it('LOD0 cube: RENDER_RADIUS=8, RENDER_RADIUS_Y=3, LOD0_CUBE_SLOTS=2023', () => {
+        expect(W.RENDER_RADIUS).toBe(8);
+        expect(W.RENDER_RADIUS_Y).toBe(3);
+        // (2·8+1)·(2·3+1)·(2·8+1) = 17·7·17 = 2023 slots = 8092 bytes SSBO.
+        expect(W.LOD0_CUBE_SLOTS).toBe(2023);
+    });
+
     it('BlockInfoSsbo = 32B (8 u32 fields)', () => {
         expect(W.BLOCK_INFO_U32).toBe(8);
         expect(W.BLOCK_INFO_BYTES).toBe(32);

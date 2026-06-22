@@ -2,6 +2,7 @@
 // Frame loop. Per frame: allocate near chunks, build job lists, dispatch
 // gen -> mesh -> finalize compute passes, then render pass with drawIndirect.
 import * as W from './world';
+import { RENDER_RADIUS, RENDER_RADIUS_Y } from './world';
 import * as C from './camera';
 import * as CM from './chunk_manager';
 import * as G from './gpu';
@@ -61,8 +62,8 @@ export function lod1InDonutHole(dx: number, dy: number, dz: number): boolean {
 // LOD0 r=8 ry=3 = 17·7·17 = 2023 chunks (±128 blocks horiz).
 // LOD1 r=15 ry=4 = 31·9·31 = 8649 chunks, each covers 32³ world (±480 blocks
 // horiz ≈ 2.7x old r=11 = 176 blocks). Total 10672 ≤ MAX_ACTIVE_CHUNKS=10922.
-export const RENDER_RADIUS = 8;
-export const RENDER_RADIUS_Y = 3;
+// bug_hunt_67: RENDER_RADIUS/Y moved to world.ts to avoid gpu→engine cycle.
+export { RENDER_RADIUS, RENDER_RADIUS_Y } from './world';
 export const RENDER_RADIUS_LOD1 = 15;
 export const RENDER_RADIUS_Y_LOD1 = 4;
 export const LOD1_WORLD_SCALE = 2;  // 1 << detailLevel=1
@@ -467,6 +468,12 @@ export class Engine {
         device.queue.writeBuffer(gpu.jobListMesh, 0, meshSsbo as unknown as BufferSource);
         device.queue.writeBuffer(gpu.jobListActive, 0, activeJobs.ssbo as unknown as BufferSource);
 
+        // bug_hunt_67: LOD0 cube meshed-state map for frag.wgsl LOD1 discard.
+        // Player anchor = lastPlayerChunk (= LOD0 cube anchor; playerSpawned
+        // path; pre-spawn uses TECTONIC_BASE_SURFACE_WORLD=0 → same chunk Y).
+        const lod0Map = cm.buildLod0CubeMeshed(this.lastPlayerChunk);
+        device.queue.writeBuffer(gpu.lod0CubeMeshed, 0, lod0Map as unknown as BufferSource);
+
         if (this.dirtyVoxels.size > 0) {
             const bytes = W.CHUNK_VOL * 4;
             for (const [handle, vox] of this.dirtyVoxels) {
@@ -494,6 +501,7 @@ export class Engine {
                 { binding: 6, resource: { buffer: gpu.jobListGen } },
                 { binding: 7, resource: { buffer: gpu.chunkVertexCounts } },
                 { binding: 9, resource: { buffer: gpu.columnHeightmaps } },
+                { binding: 10, resource: { buffer: gpu.lod0CubeMeshed } },
                 { binding: 11, resource: gpu.atlasTexture.createView() },
             ],
         });
@@ -509,6 +517,7 @@ export class Engine {
                 { binding: 6, resource: { buffer: gpu.jobListMesh } },
                 { binding: 7, resource: { buffer: gpu.chunkVertexCounts } },
                 { binding: 9, resource: { buffer: gpu.columnHeightmaps } },
+                { binding: 10, resource: { buffer: gpu.lod0CubeMeshed } },
                 { binding: 11, resource: gpu.atlasTexture.createView() },
             ],
         });
@@ -524,6 +533,7 @@ export class Engine {
                 { binding: 6, resource: { buffer: gpu.jobListActive } },
                 { binding: 7, resource: { buffer: gpu.chunkVertexCounts } },
                 { binding: 9, resource: { buffer: gpu.columnHeightmaps } },
+                { binding: 10, resource: { buffer: gpu.lod0CubeMeshed } },
                 { binding: 11, resource: gpu.atlasTexture.createView() },
             ],
         });

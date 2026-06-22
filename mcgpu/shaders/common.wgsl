@@ -92,6 +92,45 @@ struct ChunkTable {
 // address → no race. Costs 4x memory (2MB→8MB arena); trivial.
 @group(0) @binding(0) var<storage, read_write> voxelArena: array<u32>;
 
+// bug_hunt_67: LOD1 boundary geometry divergence (LOD1 chunk's coarser surface
+// visible through LOD0 detailed air pockets at the LOD0/LOD1 boundary).
+// Solution: fragment-shader discard on LOD1 frags whose world voxel falls in
+// an LOD0 chunk that is MESHED/DIRTY/MESHING. Indexed: cube-rel pos
+// (dx, dy, dz) ∈ [-RENDER_RADIUS, +RENDER_RADIUS] × [-RENDER_RADIUS_Y, +RENDER_RADIUS_Y] × [-RENDER_RADIUS, +RENDER_RADIUS]
+// Stored as flat indexed u32 array: 17·7·17 = 2023 entries = ~8KB.
+// Value: 1 = LOD0 chunk meshed here, 0 = no LOD0 / not meshed (LOD1 fills).
+// ster playerChunk (LOD0 cube anchor) comes from FrameUbo.playerChunkX/Y/Z.
+const LOD0_DIM_X : u32 = 17u;
+const LOD0_DIM_Y : u32 = 7u;
+const LOD0_DIM_Z : u32 = 17u;
+const LOD0_RADIUS : i32 = 8;
+const LOD0_RADIUS_Y : i32 = 3;
+
+@group(0) @binding(10) var<storage, read> lod0CubeMeshed: array<u32>;
+
+fn lod0CubeIndex(dx: i32, dy: i32, dz: i32) -> u32 {
+    let cx = u32(dx + LOD0_RADIUS);
+    let cy = u32(dy + LOD0_RADIUS_Y);
+    let cz = u32(dz + LOD0_RADIUS);
+    return cy * LOD0_DIM_X * LOD0_DIM_Z + cx * LOD0_DIM_Z + cz;
+}
+
+// Returns true iff the LOD0 chunk containing worldPos is meshed/active.
+// Uses playerChunk (LOD0 cube anchor) from FrameUbo.
+// ponytail: 1 u32 read per LOD1 frag. ~1 ns texture-like. Upgrade: prebake as
+// 3D texture (depth24) + textureLoad; same cost.
+fn lod0MeshedAt(worldWorldPos: vec3<f32>, anchorY: i32) -> bool {
+    // LOD0 chunk coord = floor(worldPos / CHUNK_DIM).
+    let lc = vec3<i32>(floor(worldWorldPos / f32(CHUNK_DIM)));
+    let anchor = vec3<i32>(frame.playerChunkX, anchorY, frame.playerChunkZ);
+    let d = lc - anchor;
+    // Out-of-cube: LOD0 will never mesh here → return false (LOD1 must render).
+    if (d.x < -LOD0_RADIUS || d.x > LOD0_RADIUS) { return false; }
+    if (d.y < -LOD0_RADIUS_Y || d.y > LOD0_RADIUS_Y) { return false; }
+    if (d.z < -LOD0_RADIUS || d.z > LOD0_RADIUS) { return false; }
+    return lod0CubeMeshed[lod0CubeIndex(d.x, d.y, d.z)] != 0u;
+}
+
 @group(0) @binding(1) var<storage, read_write> chunkTable: ChunkTable;
 
 // bug_hunt_53: read-only mirrors for FRAGMENT stage (writes go via binding 0/1
