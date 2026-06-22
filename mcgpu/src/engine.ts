@@ -305,12 +305,32 @@ export class Engine {
         const pcx = W.worldToChunk(this.camera.pos[0]);
         const pcy = W.worldToChunk(this.camera.pos[1]);
         const pcz = W.worldToChunk(this.camera.pos[2]);
+        // bug_hunt_76 + bug_hunt_80: lastPlayerChunk stores the LOD0 cube
+        // anchor (= pcy post-spawn) so buildLod0CubeMeshed + writeFrameUbo
+        // see the same Y the allocator used.
+        // bug_hunt_81: removed all `TECTONIC_BASE_SURFACE_WORLD`-derived Y
+        // anchoring. Prior art:
+        //   - sea-anchor `min(pcy, seaY)` (bug_hunt_78): locked LOD0 cube at
+        //     y∈[-48,64) → "63-64 bug" + "above 64 always LOD1" (rays had no
+        //     LOD0 to hit).
+        //   - quantized `floor((pcy+rY)/(2rY+1))*(2rY+1)` (bug_hunt_79): step
+        //     boundaries at pcy=4/11/... visibly unloaded whole cube at once.
+        //   - LOD1 cube Y anchored to sea with ±rY1 chunks = ±128 world Y:
+        //     flying above y≈128 left player vertically outside LOD1 cube →
+        //     "above 112 unloads chunks" (lpcy>4 evicted, no LOD1 → top of
+        //     LOD0 cube visibly sheared off where LOD1 was the only filler).
+        // Final form: BOTH cube anchors follow player Y. No TECTONIC sea-
+        // anchor anywhere in chunk allocation. Same Y crossings re-stream one
+        // row (per LOD); same churn X/Z always had. Pre-spawn still uses seaY
+        // so cube covers spawn area before player Y is set.
+        const seaChunkYEarly = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
+        const anchorYEarly = this.playerSpawned ? pcy : seaChunkYEarly;
 
         if (pcx === this.lastPlayerChunk[0]
-            && pcy === this.lastPlayerChunk[1]
+            && anchorYEarly === this.lastPlayerChunk[1]
             && pcz === this.lastPlayerChunk[2]) return;
 
-        this.lastPlayerChunk = [pcx, pcy, pcz];
+        this.lastPlayerChunk = [pcx, anchorYEarly, pcz];
 
         const r = RENDER_RADIUS;
         const rY = RENDER_RADIUS_Y;
@@ -320,27 +340,16 @@ export class Engine {
         const lpcz = Math.floor(this.camera.pos[2] / (W.CHUNK_DIM * lodScale));
         const r1 = RENDER_RADIUS_LOD1;
         const rY1 = RENDER_RADIUS_Y_LOD1;
-        // LOD0 cube Y anchored at sea-level when player is ABOVE sea level
-        // (flying up, mountain climbing) — cube stays where the world is
-        // (ground at y=0..62) so lighting/terrain remains in LOD0 view.
-        // When player is BELOW sea level (caves), cube follows player down
-        // so cave surroundings stay covered. min(pcy, seaY) does both:
-        //   player y=112 → anchor=0 → cube covers [-48,48] = ground ✓
-        //   player y=11  → anchor=0 → cube covers [-48,48] = surface ✓
-        //   player y=-60 → anchor=-4 → cube covers [-80,-16] = caves ✓
-        // Previously anchor followed player Y always → at y=112 cube was at
-        // Y=[64,176] (all air, no terrain) → "all LOD0 disappeared" when
-        // flying from y=11 to y=112.
+        // bug_hunt_81: LOD1 cube Y anchor = lpcy (player LOD1 Y, NOT sea).
+        // Prior sea-anchor (anchorY1=0) capped LOD1 cube at world y∈[-128,
+        // 160) — flying above ~112 visibly unloaded LOD1 (no fallback above
+        // cube). Player-follow keeps LOD1 covering the player at any Y.
+        // Cube Y membership now uses delta from lpcy (matches LOD0 pattern).
         const seaChunkY = W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
-        const anchorY = this.playerSpawned ? Math.min(pcy, seaChunkY) : seaChunkY;
-        // LOD1 cube Y anchored at sea-level, NOT player Y. Surface world is
-        // loosely plane-of-sea-level; LOD1=Y cube of ±rY1 chunks (±128 blocks
-        // around sea level) covers surface + close caves. Anchoring stable
-        // means vertical player movement doesn't shift the LOD1 cube each
-        // LOD1-chunk-Y crossing — which allocated a fresh front ring needing
-        // 2-3 frame gen+mesh while the back ring was freed instantly → visible
-        // flicker "outside outer ring" at every y=128, y=160, ... boundary.
-        const anchorY1 = Math.floor(TECTONIC_BASE_SURFACE_WORLD / (W.CHUNK_DIM * lodScale));
+        const anchorY = this.playerSpawned ? pcy : seaChunkY;
+        const anchorY1 = this.playerSpawned
+            ? Math.floor(this.camera.pos[1] / (W.CHUNK_DIM * lodScale))
+            : Math.floor(TECTONIC_BASE_SURFACE_WORLD / (W.CHUNK_DIM * lodScale));
         const quiet = new URLSearchParams(location.search).has('quiet');
 
         // Evict: free every allocated chunk outside its LOD's cube.

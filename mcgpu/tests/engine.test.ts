@@ -3,6 +3,9 @@
 import { describe, it, expect } from 'vitest';
 import * as W from '../src/world';
 import { GEN_FLAGS_DEFAULT, RENDER_RADIUS, RENDER_RADIUS_Y, RENDER_RADIUS_LOD1, RENDER_RADIUS_Y_LOD1, lod1InDonutHole, shouldEvictLOD } from '../src/engine';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 describe('engine constants', () => {
     it('GEN_FLAGS_DEFAULT enables all 3 go-crazy gen features', () => {
@@ -130,5 +133,38 @@ describe('engine constants', () => {
             expect(shouldEvictLOD(2, 0, 0, 0)).toBe(true);
             expect(shouldEvictLOD(99, 0, 0, 0)).toBe(true);
         });
+    });
+
+    // bug_hunt_76 + bug_hunt_80 + bug_hunt_81: both cube anchors follow
+    // player Y. Final form (no sea-anchor anywhere in chunk allocation):
+    //   - bug_hunt_76: lastPlayerChunk stores the anchor the allocator uses.
+    //     Otherwise SSBO/UBO diverge from allocator → no frag discard → BOTH
+    //     LOD0+LOD1 render same voxels.
+    //   - bug_hunt_80 (63-64 bug): LOD0 cube Y anchor = pcy. Sea-anchor
+    //     `min(pcy, seaY)` had locked cube at y∈[-48,64) → no LOD0 above 64.
+    //   - bug_hunt_81 (112 unload): LOD1 cube Y anchor = lpcy. Prior sea
+    //     anchor (anchorY1=0) capped LOD1 at world y∈[-128,160) → player
+    //     above ~112 found no LOD1 chunks covering the area between top of
+    //     LOD0 cube and bottom of LOD1 cube → cubes sheared off vertically.
+    // No TECTONIC_BASE_SURFACE_WORLD-derived Y anchor in chunk allocation.
+    // Only spawn-finders (findSpawnY*) legitimately use seaY to scan for
+    // ground near the surface; cube allocators never reference it post-spawn.
+    it('bug_hunt_81: no sea-anchor in chunk allocation; both cubes follow player Y', () => {
+        const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'engine.ts'), 'utf8');
+        // LOD0 anchor must be pcy post-spawn.
+        expect(src).toMatch(/const\s+anchorY\s*=\s*this\.playerSpawned\s*\?\s*pcy\s*:\s*seaChunkY/);
+        // LOD1 anchor must be lpcy post-spawn (mirrors LOD0 pattern in LOD1 units).
+        const anchorY1Idx = src.indexOf('const anchorY1');
+        expect(anchorY1Idx).toBeGreaterThan(-1);
+        const anchorY1Decl = src.slice(anchorY1Idx, src.indexOf(';', anchorY1Idx) + 1);
+        expect(anchorY1Decl).toMatch(/playerSpawned/);
+        expect(anchorY1Decl).toMatch(/camera\.pos\[1\]\s*\/\s*\(W\.CHUNK_DIM\s*\*\s*lodScale\)/);
+        // Negative pins: prior-art forms MUST be gone.
+        expect(src).not.toMatch(/Math\.min\(\s*pcy,\s*seaChunkY\s*\)/);                       // sea-anchor
+        expect(src).not.toMatch(/Math\.floor\(\(pcy\s*\+\s*rY\w*\)\s*\/\s*cubeStep/);          // quantize step
+        expect(src).not.toMatch(/anchorY1\s*=\s*Math\.floor\(\s*TECTONIC_BASE_SURFACE_WORLD\s*\/\s*\(W\.CHUNK_DIM\s*\*\s*lodScale\)\)/); // LOD1 sea-anchor (post-spawn bug_hunt_81 form)
+        // lastPlayerChunk must store the anchor the allocator used.
+        expect(src).toMatch(/this\.lastPlayerChunk\s*=\s*\[\s*pcx\s*,\s*anchorYEarly/);
+        expect(src).toMatch(/&&\s*anchorYEarly\s*===\s*this\.lastPlayerChunk\[1\]/);
     });
 });

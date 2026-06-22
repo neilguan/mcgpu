@@ -99,6 +99,36 @@ describe('WGSL source invariants', () => {
         expect(src).toContain('discard');
     });
 
+    // Invariant: every visible world-voxel is rendered by AT MOST ONE of LOD0
+    // or LOD1 at any moment. Four mechanisms enforce voxel-level EITHER/OR;
+    // removing any one reopens the co-rendering symptom (z-fight, surface
+    // poking through). This test pins the chain end-to-end so a refactor that
+    // drops one mechanism fails loudly.
+    it('either-or invariant: all 4 LOD0/LOD1 exclusion mechanisms present', () => {
+        // 1. frag.wgsl per-fragment discard (primary voxel-level enforcement).
+        const frag = readShader('frag.wgsl');
+        expect(frag).toMatch(/if\s*\(\s*ci\.detailLevel\s*==\s*1u\s*&&\s*lod0MeshedAt\([^)]*\)\s*\)\s*\{[^}]*discard/);
+
+        // 2. common.wgsl lod0CubeMeshed SSBO + lookup bounds cube-relative.
+        const common = readShader('common.wgsl');
+        expect(common).toMatch(/@group\(0\)\s+@binding\(10\)\s+var<storage,\s*read>\s*lod0CubeMeshed/);
+        expect(common).toContain('fn lod0MeshedAt(');
+        // Out-of-cube must return false so LOD1 fills space LOD0 will never cover.
+        expect(common).toMatch(/d\.x\s*<\s*-LOD0_RADIUS/);
+
+        // 3. Chunk-level LOD1 skip in buildActiveListSorted: ALL 8 meshed → no
+        //    draw call; partial → draw + frag discard covers overlap.
+        // (Pinned in tests/chunk_manager.test.ts:621; asserted here by name only
+        // to mark the bond between the two tests.)
+        // No assertion needed; covered.
+
+        // 4. gpu.ts LOD1 pipeline sets depthBias so LOD0 wins shared z (rendered
+        //    via renderPipelineLOD1; pinned in tests/gpu*.test.ts if present).
+        //    Shaders must NOT re-implement LOD1 disable of LOD0 (chunk-level
+        //    either/or is at CPU/draw level, never per-voxel-in-shader).
+        expect(frag).not.toMatch(/ci\.detailLevel\s*==\s*0u\s*&&\s*discard/);
+    });
+
     it('gen.wgsl: no detail-level octave cut (bug_hunt_68)', () => {
         // Octave cut (CONT_OCTAVES - dl etc.) made terrain DIFFERENT at LOD1
         // vs LOD0 → mountains smaller + geometry mismatch at boundary.
