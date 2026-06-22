@@ -407,3 +407,52 @@ describe('bug_hunt_55: position u8 chunk-local packing', () => {
         expect(vertSrc).toMatch(/coordX|coordY|coordZ/);
     });
 });
+
+// bug_hunt_73: AO_OFFSETS table must be in uniform [edge1, edge2, diagonal]
+// order per corner. frag.wgsl's cornerAO(s1, s2, cc) treats s1/s2 as the two
+// EDGE occluders (for the "if both sides solid → fully occluded" early-return)
+// and cc as the diagonal. Old table had non-uniform intra-corner ordering →
+// early-return fired on (diag, edge) pairs → wrong-position dark spots on
+// asymmetric occlusion. Test re-derives the expected role of each occluder
+// geometrically (compare tangent deltas to face-neighbor) and asserts each
+// corner's k=2 slot holds the diagonal.
+describe('bug_hunt_73: AO_OFFSETS uniform [edge, edge, diag] order', () => {
+    const FACE_DIRS: Array<[number, number, number]> = [
+        [1, 0, 0], [-1, 0, 0],
+        [0, 1, 0], [0, -1, 0],
+        [0, 0, 1], [0, 0, -1],
+    ];
+    // Parse common.wgsl's AO_OFFSETS table into [number, number, number][72].
+    const commonSrc = readFileSync(join(SHADERS, 'common.wgsl'), 'utf8');
+    const m = commonSrc.match(/AO_OFFSETS\s*:\s*array<vec3<i32>,\s*72>\s*=\s*array<vec3<i32>,\s*72>\(([^;]+?)\);/s);
+    expect(m).not.toBeNull();
+    const body = m![1];
+    const offs: Array<[number, number, number]> = [];
+    for (const triple of body.matchAll(/vec3<i32>\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)/g)) {
+        offs.push([parseInt(triple[1], 10), parseInt(triple[2], 10), parseInt(triple[3], 10)]);
+    }
+    expect(offs.length).toBe(72);
+
+    // For each face/corner, classify each of the 3 occluders as edge vs diag.
+    // Diagonal differs from face-neighbor (D, 0, 0) on BOTH tangent axes.
+    for (let face = 0; face < 6; face++) {
+        const D = FACE_DIRS[face];
+        const axis = Math.floor(face / 2);
+        const tangents = [0, 1, 2].filter(a => a !== axis);
+        const neighbor = D;  // face-neighbor cube offset
+        for (let c = 0; c < 4; c++) {
+            it(`face ${face} corner ${c}: k=0 edge, k=1 edge, k=2 diagonal`, () => {
+                const slots: Array<'edge' | 'diag'> = [];
+                for (let k = 0; k < 3; k++) {
+                    const o = offs[face * 12 + c * 3 + k];
+                    const d_t1 = (o[tangents[0]] - neighbor[tangents[0]]) !== 0;
+                    const d_t2 = (o[tangents[1]] - neighbor[tangents[1]]) !== 0;
+                    slots.push(d_t1 && d_t2 ? 'diag' : 'edge');
+                }
+                expect(slots[0]).toBe('edge');
+                expect(slots[1]).toBe('edge');
+                expect(slots[2]).toBe('diag');
+            });
+        }
+    }
+});
