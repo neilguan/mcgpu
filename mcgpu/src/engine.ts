@@ -41,6 +41,11 @@ export function shouldEvictLOD(dl: number, dx: number, dy: number, dz: number): 
 // LOD1 chunk size = 32 world blocks; 128/32 = 4 LOD1 chunks per side.
 // Y: LOD0 ry=3 covers ±48 world blocks; 48/32 = 1.5 → dy=1 still overlaps.
 // Allocate only if any axis is OUTSIDE the LOD0 AABB overlap zone.
+// Donut hole prevents inner LOD1 chunks from rendering as fallback while
+// their LOD0 cube overlap chunks are still meshing (visible flicker at every
+// LOD0 chunk crossing — coarse LOD1 surfaces blink through during LOD0 load).
+// With donut hole, inner LOD1 chunks are never allocated → no fallback
+// rendering, no flicker. Outer cube shape unchanged.
 export function lod1InDonutHole(dx: number, dy: number, dz: number): boolean {
     // bug_hunt_63: off-by-one. LOD0 chunk coord ±r covers world ±((r+1)*16)
     // centers (chunk cx=+8 spans world 128..144). LOD1 chunk dx covers
@@ -312,14 +317,18 @@ export class Engine {
         const lodScale = LOD1_WORLD_SCALE;
         // LOD1 player chunk coord (each LOD1 chunk = 32 blocks along axis).
         const lpcx = Math.floor(this.camera.pos[0] / (W.CHUNK_DIM * lodScale));
-        const lpcy = Math.floor(this.camera.pos[1] / (W.CHUNK_DIM * lodScale));
         const lpcz = Math.floor(this.camera.pos[2] / (W.CHUNK_DIM * lodScale));
         const r1 = RENDER_RADIUS_LOD1;
         const rY1 = RENDER_RADIUS_Y_LOD1;
         const anchorY = this.playerSpawned ? pcy : W.worldToChunk(TECTONIC_BASE_SURFACE_WORLD);
-        const anchorY1 = this.playerSpawned
-            ? lpcy
-            : Math.floor(TECTONIC_BASE_SURFACE_WORLD / (W.CHUNK_DIM * lodScale));
+        // LOD1 cube Y anchored at sea-level, NOT player Y. Surface world is
+        // loosely plane-of-sea-level; LOD1=Y cube of ±rY1 chunks (±128 blocks
+        // around sea level) covers surface + close caves. Anchoring stable
+        // means vertical player movement doesn't shift the LOD1 cube each
+        // LOD1-chunk-Y crossing — which allocated a fresh front ring needing
+        // 2-3 frame gen+mesh while the back ring was freed instantly → visible
+        // flicker "outside outer ring" at every y=128, y=160, ... boundary.
+        const anchorY1 = Math.floor(TECTONIC_BASE_SURFACE_WORLD / (W.CHUNK_DIM * lodScale));
         const quiet = new URLSearchParams(location.search).has('quiet');
 
         // Evict: free every allocated chunk outside its LOD's cube.
@@ -369,8 +378,10 @@ export class Engine {
                 }
             }
         }
-        // Phase 3 LOD1 outer ring at detailLevel=1, LOD1 chunk coords centered on lpcx/lpcz.
-        // bug_hunt_58: donut hole — skip LOD1 chunks overlapping LOD0 cube.
+        // LOD1 outer cube at detailLevel=1, LOD1 chunk coords centered on lpcx/lpcz.
+        // Cube shape (Chebyshev eviction) preserved. Donut hole skips inner LOD1
+        // chunks that overlap LOD0 cube — prevents fallback-render flicker while
+        // their LOD0 overlap chunks are mid-meshing during boundary crossings.
         for (let dz = -r1; dz <= r1; dz++) {
             for (let dx = -r1; dx <= r1; dx++) {
                 for (let dy = -rY1; dy <= rY1; dy++) {

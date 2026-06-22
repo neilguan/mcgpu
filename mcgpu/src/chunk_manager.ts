@@ -290,13 +290,16 @@ export class ChunkManager {
     // while LOD0 has GENERATING backlog, so LOD0 finishes first.
     //
     // `cameraPos` (optional): when supplied, collect ALL matching candidates,
-    // sort by squared distance to camera (closest-first), then slice to cap.
-    // ponytail: 3D Euclidean dist² handles vertical Y AND horizontal XZ in
-    // one metric — no separate per-axis sort. O(n log n) over per-LOD job
-    // pool (~8k LOD1 max), <0.5ms in profile. Without cameraPos: preserve
+    // sort by Chebyshev distance to camera (max-axis |dx|,|dy|,|dz|), then
+    // slice to cap. Chebyshev (not Euclidean) so the loading wavefront is a
+    // CUBE shell expanding from the player — forward-edge and corner chunks
+    // at the same Chebyshev ring finish in the same frame batch, so the
+    // visible LOD1 boundary is square, not circular.
+    // ponytail: Chebyshev via Math.max of abs deltas. O(n log n) over per-LOD
+    // job pool (~8k LOD1 max), <0.5ms in profile. Without cameraPos: preserve
     // Map-insertion order for back-compat with existing callers/tests.
-    // Closes the LOD0/LOD1 visible seam: closest LOD1 ring meshes before the
-    // far ring instead of allocation-loop far-corner-first.
+    // Still closes the LOD0/LOD1 seam: adjacent LOD1 ring (Cheb=4) finishes
+    // before far ring (Cheb=15) — just cube-shell-ordered, not sphere.
     buildJobListCapped(
         fromState: number,
         detailLevel: number,
@@ -322,10 +325,11 @@ export class ChunkManager {
                 const wcx = cx * dimWorld + dimWorld / 2;
                 const wcy = cy * dimWorld + dimWorld / 2;
                 const wcz = cz * dimWorld + dimWorld / 2;
-                const dx = wcx - cameraPos[0];
-                const dy = wcy - cameraPos[1];
-                const dz = wcz - cameraPos[2];
-                entries.push({ h: handle, d2: dx*dx + dy*dy + dz*dz });
+                // Chebyshev distance = max(|dx|, |dy|, |dz|) in world-block units.
+                const dx = Math.abs(wcx - cameraPos[0]);
+                const dy = Math.abs(wcy - cameraPos[1]);
+                const dz = Math.abs(wcz - cameraPos[2]);
+                entries.push({ h: handle, d2: Math.max(dx, Math.max(dy, dz)) });
             } else {
                 // back-compat path: insertion order, break at cap (old behavior).
                 if (handles.length >= cap) break;
@@ -460,10 +464,13 @@ export class ChunkManager {
             const wcx = cx * dimWorld + dimWorld / 2;
             const wcy = cy * dimWorld + dimWorld / 2;
             const wcz = cz * dimWorld + dimWorld / 2;
-            const dx = wcx - cameraPos[0];
-            const dy = wcy - cameraPos[1];
-            const dz = wcz - cameraPos[2];
-            handleEntries.push({ h: handle, d2: dx*dx + dy*dy + dz*dz, dl, cx, cy, cz });
+            // Chebyshev distance (cube-shell sort) for consistency with gen/mesh
+            // job sort and future LOD2+. Match across all LOD distance math so
+            // no Euclidean-Chebyshev mismatch surfaces when adding LOD2.
+            const dx = Math.abs(wcx - cameraPos[0]);
+            const dy = Math.abs(wcy - cameraPos[1]);
+            const dz = Math.abs(wcz - cameraPos[2]);
+            handleEntries.push({ h: handle, d2: Math.max(dx, Math.max(dy, dz)), dl, cx, cy, cz });
         }
         handleEntries.sort((a, b) => a.d2 - b.d2 || a.dl - b.dl);
         const out = handleEntries.map(e => e.h);

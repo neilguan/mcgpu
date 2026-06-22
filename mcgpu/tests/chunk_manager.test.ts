@@ -364,16 +364,18 @@ describe('ChunkManager', () => {
     // that seam appears because LOD1 has a per-frame cap (256) and Map
     // insertion order (= allocation loop order) puts the far corner first,
     // so the closest LOD1 ring (the donut ring adjacent to LOD0 cube) was
-    // meshing LAST. Distance sort = closest LOD1 meshed first → seam closed.
-    // Sort is 3D Euclidean, so both vertical (Y) and horizontal (XZ) distances
-    // drive ordering; chunks overhead vs sideways both count.
+    // meshing LAST. Chebyshev distance sort = cube-shell wavefront expanding
+    // from the player → forward-edge and corner chunks at same Chebyshev
+    // ring finish in same batch → visible LOD1 boundary is square, not
+    // circular. (Render order buildActiveListSorted stays Euclidean —
+    // separate concern; that's GPU depth-sort correctness.)
     describe('buildJobListCapped (camera-sorted, closest-first)', () => {
-        it('returns handles in non-decreasing squared distance from camera', () => {
+        it('returns handles in non-decreasing Chebyshev distance from camera', () => {
             // Camera at origin. LOD1 chunks dimWorld=32, centers:
-            //  (-1,0,0)=(-16,16,16) d²=256+256+256=768
-            //  (1,0,0)=(48,16,16)   d²=2304+256+256=2816
-            //  (0,1,0)=(16,48,16)   d²=256+2304+256=2816 (tie with above)
-            //  (0,0,1)=(16,16,48)   d²=256+256+2304=2816 (tie with above)
+            //  (-1,0,0): centers (-16,16,16). Cheb=max(16,16,16)=16
+            //  (1,0,0):  (48,16,16).         Cheb=48 — three-way tie with:
+            //  (0,1,0):  (16,48,16).         Cheb=48
+            //  (0,0,1):  (16,16,48).         Cheb=48
             // Allocate far-first in Map order to confirm sort overrides it.
             cm.allocate({ x: 1, y: 0, z: 0 }, 1);
             cm.allocate({ x: 0, y: 1, z: 0 }, 1);
@@ -381,18 +383,18 @@ describe('ChunkManager', () => {
             cm.allocate({ x: -1, y: 0, z: 0 }, 1);
             const sorted = cm.buildJobListCapped(W.CS_GENERATING, 1, 100, [0, 0, 0]);
             expect(sorted.handles.length).toBe(4);
-            // Closest must be first: (-1,0,0).
+            // Cheb=16 chunk (-1,0,0) must be first.
             expect(cm.getCoord(sorted.handles[0])).toEqual([-1, 0, 0]);
-            // Verify monotonic non-decreasing squared distance.
-            const d2 = (h: number) => {
+            // Verify monotonic non-decreasing Chebyshev distance.
+            const cheb = (h: number) => {
                 const [cx, cy, cz] = cm.getCoord(h);
                 const wcx = cx * 32 + 16;
                 const wcy = cy * 32 + 16;
                 const wcz = cz * 32 + 16;
-                return wcx*wcx + wcy*wcy + wcz*wcz;
+                return Math.max(Math.abs(wcx), Math.max(Math.abs(wcy), Math.abs(wcz)));
             };
             for (let i = 1; i < sorted.handles.length; i++) {
-                expect(d2(sorted.handles[i])).toBeGreaterThanOrEqual(d2(sorted.handles[i - 1]));
+                expect(cheb(sorted.handles[i])).toBeGreaterThanOrEqual(cheb(sorted.handles[i - 1]));
             }
         });
 

@@ -60,39 +60,26 @@ describe('engine constants', () => {
 
     // Phase 3: bug_hunt_58 — LOD0 and LOD1 chunks at same world space both
     // rendered. Fix: donut allocation; LOD1 skips inner hole covered by LOD0.
+    // Restored after bug found: removing donut hole made inner LOD1 chunks
+    // render as fallback during LOD0 boundary meshing → flicker at every
+    // LOD0 chunk crossing.
     describe('lod1InDonutHole (bug_hunt_58: LOD0/LOD1 overlap)', () => {
         it('LOD1 chunk at origin overlaps LOD0 cube → returns true (skip)', () => {
-            // LOD0 r=8 ry=3 covers ±128 X/Z, ±48 Y world blocks.
-            // LOD1 chunk at (0,0,0) covers 32³ world blocks centered on player
-            // → fully inside LOD0 cube → must skip allocation.
             expect(lod1InDonutHole(0, 0, 0)).toBe(true);
         });
-
         it('LOD1 chunk just outside LOD0 on +X → returns false (allocate)', () => {
-            // LOD0 chunk cx=+8 ends at world 144. First LOD1 alloc is dx=4 at
-            // world 128..160 — partial overlap fills 144..160 gap.
             expect(lod1InDonutHole(4, 0, 0)).toBe(false);
             expect(lod1InDonutHole(5, 0, 0)).toBe(false);
         });
-
         it('LOD1 chunk just outside LOD0 on -Y → returns false (allocate)', () => {
-            // LOD0 Y extent = (3+1)*16=64 (chunk cy=3 ends at world 64). First
-            // LOD1 alloc is dy=2 (world 64..96), no gap.
             expect(lod1InDonutHole(0, 2, 0)).toBe(false);
         });
-
         it('LOD1 chunk at dx=3,dz=3 corner still inside LOD0 (skip)', () => {
-            // LOD0 chunk cx=+8 at world 128..144. LOD1 dx=3 = world 96..128,
-            // fully inside LOD0 → skip allocation.
             expect(lod1InDonutHole(3, 0, 3)).toBe(true);
         });
-
         it('LOD1 chunk at dx=4,dz=4 corner → outside, allocate (fills gap)', () => {
-            // bug_hunt_63 fix: dx=4 partially overlaps LOD0 corner (128..144)
-            // AND fills 144..160 — must allocate to avoid donut gap.
             expect(lod1InDonutHole(4, 0, 4)).toBe(false);
         });
-
         it('LOD1 chunk past corner (5,0,5) → outside, allocate', () => {
             expect(lod1InDonutHole(5, 0, 5)).toBe(false);
         });

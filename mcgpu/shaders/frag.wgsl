@@ -133,10 +133,14 @@ fn main(in: VsOut) -> @location(0) vec4<f32> {
     let tint = tintForFace(in.blockId, in.face);
     var color = albedo.rgb * shading * tint;
 
-    // Linear fog, MC-style: clear until FOG_START, fogged at FOG_END.
+    // Linear fog, MC-style. Distance metric = Chebyshev (max-axis |dx,dy,dz|)
+    // not Euclidean length — fog shell is a CUBE expanding from the player,
+    // matching cube-allocated LOD1 boundary, so forward and diagonal both
+    // start fogging at the same axis-distance (no circular silhouette).
     let FOG_START = 1200.0;
     let FOG_END   = 4000.0;
-    let dist = length(in.worldPos - frame.camPos.xyz);
+    let d = in.worldPos - frame.camPos.xyz;
+    let dist = max(abs(d.x), max(abs(d.y), abs(d.z)));
     let fogFactor = clamp((dist - FOG_START) / (FOG_END - FOG_START), 0.0, 1.0);
     color = mix(color, frame.fogColor_frame.xyz, fogFactor);
 
